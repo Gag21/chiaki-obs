@@ -1085,14 +1085,47 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
 	obs_properties_t *props = obs_properties_create();
 
+	static const struct {
+		const char *prop_name;
+		const char *tip_key;
+	} prop_tips[] = {
 #ifdef _WIN32
-	obs_properties_add_button(props, "import_chiaki_btn",
-				  obs_module_text("ImportChiakiButton"), btn_import_chiaki_cb);
+		{"import_chiaki_btn", "ImportChiakiTip"},
+#endif
+		{S_HOST, "HostTip"},
+		{"discover_btn", "DiscoverTip"},
+		{S_IS_PS5, "IsPS5Tip"},
+		{S_REGIST_KEY, "RegistKeyTip"},
+		{S_MORNING_KEY, "MorningKeyTip"},
+		{S_PSN_ACCOUNT_ID, "PsnAccountIdTip"},
+		{S_REGIST_PIN, "RegistPinTip"},
+		{"register_btn", "RegisterTip"},
+		{S_RESOLUTION, "ResolutionTip"},
+		{S_FPS, "FPSTip"},
+		{S_CODEC, "CodecTip"},
+		{S_BITRATE, "BitrateTip"},
+		{S_HW_DECODER, "HwDecoderTip"},
+		{S_CPU_THREADS, "CpuThreadsTip"},
+		{S_WAKE_ON_CONNECT, "WakeOnConnectTip"},
+		{S_AUTO_CONNECT, "AutoConnectTip"},
+		{S_ENABLE_DUALSENSE, "EnableDualSenseTip"},
+		{S_DISABLE_BITRATE_DOWNGRADE, "DisableBitrateDowngradeTip"},
+		{S_PACKET_LOSS_MAX_PCT, "PacketLossMaxPctTip"},
+		{S_DISABLE_RES_DOWNGRADE, "DisableResDowngradeTip"},
+		{S_DUMP_RAW, "DumpRawBitstreamTip"},
+		{S_DUMP_RAW_PATH, "DumpRawPathTip"},
+		{"connect_btn", "ConnectTip"},
+		{"disconnect_btn", "DisconnectTip"},
+	};
+
+#ifdef _WIN32
+	obs_properties_add_button2(props, "import_chiaki_btn",
+				   obs_module_text("ImportChiakiButton"), btn_import_chiaki_cb, NULL);
 #endif
 
 	obs_properties_add_text(props, S_HOST, obs_module_text("Host"), OBS_TEXT_DEFAULT);
-	obs_properties_add_button(props, "discover_btn", obs_module_text("DiscoverButton"),
-				  btn_discover_cb);
+	obs_properties_add_button2(props, "discover_btn", obs_module_text("DiscoverButton"),
+				   btn_discover_cb, NULL);
 	obs_properties_add_bool(props, S_IS_PS5, obs_module_text("IsPS5"));
 
 	obs_properties_add_text(props, S_REGIST_KEY, obs_module_text("RegistKey"),
@@ -1102,8 +1135,8 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 	obs_properties_add_text(props, S_PSN_ACCOUNT_ID, obs_module_text("PsnAccountId"),
 				OBS_TEXT_DEFAULT);
 	obs_properties_add_int(props, S_REGIST_PIN, obs_module_text("RegistPin"), 0, 99999999, 1);
-	obs_properties_add_button(props, "register_btn", obs_module_text("RegisterButton"),
-				  btn_register_cb);
+	obs_properties_add_button2(props, "register_btn", obs_module_text("RegisterButton"),
+				   btn_register_cb, NULL);
 
 	obs_property_t *res = obs_properties_add_list(
 		props, S_RESOLUTION, obs_module_text("Resolution"), OBS_COMBO_TYPE_LIST,
@@ -1166,10 +1199,16 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 				OBS_PATH_FILE_SAVE,
 				"Raw Video Bitstream (*.h265 *.h264);;All Files (*.*)", NULL);
 
-	obs_properties_add_button(props, "connect_btn", obs_module_text("ConnectButton"),
-				  btn_connect_cb);
-	obs_properties_add_button(props, "disconnect_btn", obs_module_text("DisconnectButton"),
-				  btn_disconnect_cb);
+	obs_properties_add_button2(props, "connect_btn", obs_module_text("ConnectButton"),
+				   btn_connect_cb, NULL);
+	obs_properties_add_button2(props, "disconnect_btn", obs_module_text("DisconnectButton"),
+				   btn_disconnect_cb, NULL);
+
+	for (size_t i = 0; i < sizeof(prop_tips) / sizeof(prop_tips[0]); i++) {
+		obs_property_t *p = obs_properties_get(props, prop_tips[i].prop_name);
+		if (p)
+			obs_property_set_long_description(p, obs_module_text(prop_tips[i].tip_key));
+	}
 
 	return props;
 }
