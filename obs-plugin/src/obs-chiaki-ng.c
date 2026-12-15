@@ -366,6 +366,24 @@ static void stop_stream(chiaki_obs_source_t *ctx)
 	chiaki_mutex_unlock(&ctx->state_mutex);
 }
 
+static const char *normalize_hw_decoder(const char *val)
+{
+	if (!val || !val[0] || strcmp(val, "none") == 0 ||
+	    strcmp(val, "Software (Lossless CPU YUV)") == 0)
+		return NULL;
+	if (strcmp(val, "D3D11VA (Windows)") == 0)
+		return "d3d11va";
+	if (strcmp(val, "DXVA2 (Windows)") == 0)
+		return "dxva2";
+	if (strcmp(val, "CUDA / NVDEC") == 0)
+		return "cuda";
+	if (strcmp(val, "VA-API (Linux)") == 0)
+		return "vaapi";
+	if (strcmp(val, "VideoToolbox (macOS)") == 0)
+		return "videotoolbox";
+	return val;
+}
+
 static bool start_stream(chiaki_obs_source_t *ctx)
 {
 	stop_stream(ctx);
@@ -417,14 +435,19 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 		chiaki_discovery_wakeup(&ctx->log, NULL, ctx->host, cred, ctx->is_ps5);
 	}
 
-	const char *hw_name =
-		(ctx->hw_decoder && ctx->hw_decoder[0] && strcmp(ctx->hw_decoder, "none") != 0)
-			? ctx->hw_decoder
-			: NULL;
+	const char *hw_name = normalize_hw_decoder(ctx->hw_decoder);
 
 	ChiakiErrorCode err = chiaki_ffmpeg_decoder_init(
 		&ctx->video_decoder, &ctx->log, info.video_profile.codec,
 		info.video_profile.max_fps, hw_name, NULL, on_video_frame_available, ctx);
+	if (err != CHIAKI_ERR_SUCCESS && hw_name != NULL) {
+		blog(LOG_WARNING,
+		     "[obs-chiaki-ng] Hardware decoder '%s' unavailable, falling back to software decoder.",
+		     hw_name);
+		err = chiaki_ffmpeg_decoder_init(
+			&ctx->video_decoder, &ctx->log, info.video_profile.codec,
+			info.video_profile.max_fps, NULL, NULL, on_video_frame_available, ctx);
+	}
 	if (err != CHIAKI_ERR_SUCCESS) {
 		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to init FFmpeg decoder: %s",
 		     chiaki_error_string(err));
@@ -948,7 +971,7 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 	obs_properties_add_int(props, S_BITRATE, obs_module_text("Bitrate"), 2000, 100000, 1000);
 
 	obs_property_t *hw = obs_properties_add_list(
-		props, S_HW_DECODER, obs_module_text("HwDecoder"), OBS_COMBO_TYPE_EDITABLE,
+		props, S_HW_DECODER, obs_module_text("HwDecoder"), OBS_COMBO_TYPE_LIST,
 		OBS_COMBO_FORMAT_STRING);
 	obs_property_list_add_string(hw, "Software (Lossless CPU YUV)", "none");
 	obs_property_list_add_string(hw, "D3D11VA (Windows)", "d3d11va");
