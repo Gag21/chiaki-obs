@@ -49,7 +49,9 @@ Copy `obs-chiaki-ng.dll` into `C:\Program Files\obs-studio\obs-plugins\64bit\` (
 
 ## Usage in OBS Studio
 1. Add a new source → **PlayStation Remote Play (chiaki-ng)**.
-2. Click **Discover PS5/PS4 on LAN** (or enter your console's IP).
-3. Enter your **PSN Account ID (Base64)** and the **8-Digit Remote Play PIN** from PS5 *Settings → System → Remote Play → Link Device*, then click **Pair / Register Console**.
-4. Choose **1080p**, **60 fps**, **H.265 / HEVC (PS5)** (or **H.265 / HEVC HDR (10-bit)**), and set a high bitrate (e.g. `30000`–`50000` kbps on Ethernet).
+2. If you already have `chiaki-ng` configured on Windows, click **Import Settings from chiaki-ng** to automatically pull your saved PS5/PS4 registration keys, codec, resolution, FPS, bitrate, and discover your console's LAN IP.
+3. Otherwise:
+   - Click **Discover PS5/PS4 on LAN** (or enter your console's IP).
+   - Enter your **PSN Account ID (Base64)** and the **8-Digit Remote Play PIN** from PS5 *Settings → System → Remote Play → Link Device*, then click **Pair / Register Console**.
+4. Choose **1080p**, **60 fps**, **H.265 / HEVC (PS5)** (or **H.265 / HEVC HDR (10-bit)**), and set a high bitrate (e.g. `30000`–`100000` kbps on Ethernet).
 5. Click **Connect / Reconnect**.

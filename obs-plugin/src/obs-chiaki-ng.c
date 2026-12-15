@@ -2,7 +2,6 @@
 
 #include <obs-module.h>
 #include <util/platform.h>
-#include <util/threading.h>
 
 #include <chiaki/base64.h>
 #include <chiaki/common.h>
@@ -12,9 +11,17 @@
 #include <chiaki/opusdecoder.h>
 #include <chiaki/regist.h>
 #include <chiaki/session.h>
+#include <chiaki/thread.h>
 
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,7 +51,7 @@ typedef struct chiaki_obs_source {
 	obs_source_t *source;
 	ChiakiLog log;
 
-	pthread_mutex_t state_mutex;
+	ChiakiMutex state_mutex;
 	bool running;
 	bool connected;
 
@@ -65,7 +72,7 @@ typedef struct chiaki_obs_source {
 	uint64_t audio_samples_total;
 
 	/* Optional lossless raw Annex-B H.264/HEVC bitstream capture */
-	pthread_mutex_t dump_mutex;
+	ChiakiMutex dump_mutex;
 	FILE *dump_file;
 
 	/* Cached settings */
@@ -203,9 +210,17 @@ static void on_video_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
 		obs_frame.timestamp = now_ns;
 
 	enum video_colorspace cs = VIDEO_CS_709;
+	enum video_trc trc = VIDEO_TRC_DEFAULT;
+	uint16_t max_luminance = 0;
 	if (src->colorspace == AVCOL_SPC_BT2020_NCL || src->colorspace == AVCOL_SPC_BT2020_CL ||
 	    src->color_trc == AVCOL_TRC_SMPTE2084) {
 		cs = VIDEO_CS_2100_PQ;
+		trc = VIDEO_TRC_PQ;
+		max_luminance = 1000;
+	} else if (src->color_trc == AVCOL_TRC_ARIB_STD_B67) {
+		cs = VIDEO_CS_2100_HLG;
+		trc = VIDEO_TRC_HLG;
+		max_luminance = 1000;
 	} else if (src->colorspace == AVCOL_SPC_SMPTE170M || src->colorspace == AVCOL_SPC_BT470BG) {
 		cs = VIDEO_CS_601;
 	}
@@ -213,6 +228,8 @@ static void on_video_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
 	enum video_range_type range =
 		(src->color_range == AVCOL_RANGE_JPEG) ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
 	obs_frame.full_range = (range == VIDEO_RANGE_FULL);
+	obs_frame.trc = (uint8_t)trc;
+	obs_frame.max_luminance = max_luminance;
 
 	video_format_get_parameters_for_format(
 		cs, range, obs_fmt, obs_frame.color_matrix, obs_frame.color_range_min,
@@ -227,10 +244,10 @@ static bool on_video_sample(uint8_t *buf, size_t buf_size, int32_t frames_lost,
 {
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
 
-	pthread_mutex_lock(&ctx->dump_mutex);
+	chiaki_mutex_lock(&ctx->dump_mutex);
 	if (ctx->dump_file && buf && buf_size > 0)
 		fwrite(buf, 1, buf_size, ctx->dump_file);
-	pthread_mutex_unlock(&ctx->dump_mutex);
+	chiaki_mutex_unlock(&ctx->dump_mutex);
 
 	return chiaki_ffmpeg_decoder_video_sample_cb(
 		buf, buf_size, frames_lost, frame_recovered, &ctx->video_decoder);
@@ -309,7 +326,7 @@ static bool decode_key_field(const char *str, uint8_t *out, size_t out_len)
 
 static void stop_stream(chiaki_obs_source_t *ctx)
 {
-	pthread_mutex_lock(&ctx->state_mutex);
+	chiaki_mutex_lock(&ctx->state_mutex);
 
 	if (ctx->session_initialized) {
 		chiaki_session_stop(&ctx->session);
@@ -333,12 +350,12 @@ static void stop_stream(chiaki_obs_source_t *ctx)
 		ctx->opus_decoder_initialized = false;
 	}
 
-	pthread_mutex_lock(&ctx->dump_mutex);
+	chiaki_mutex_lock(&ctx->dump_mutex);
 	if (ctx->dump_file) {
 		fclose(ctx->dump_file);
 		ctx->dump_file = NULL;
 	}
-	pthread_mutex_unlock(&ctx->dump_mutex);
+	chiaki_mutex_unlock(&ctx->dump_mutex);
 
 	ctx->running = false;
 	ctx->connected = false;
@@ -346,18 +363,18 @@ static void stop_stream(chiaki_obs_source_t *ctx)
 	ctx->audio_start_ns = 0;
 	ctx->audio_samples_total = 0;
 
-	pthread_mutex_unlock(&ctx->state_mutex);
+	chiaki_mutex_unlock(&ctx->state_mutex);
 }
 
 static bool start_stream(chiaki_obs_source_t *ctx)
 {
 	stop_stream(ctx);
 
-	pthread_mutex_lock(&ctx->state_mutex);
+	chiaki_mutex_lock(&ctx->state_mutex);
 
 	if (!ctx->host || !ctx->host[0]) {
 		blog(LOG_WARNING, "[obs-chiaki-ng] Host IP is empty, cannot connect.");
-		pthread_mutex_unlock(&ctx->state_mutex);
+		chiaki_mutex_unlock(&ctx->state_mutex);
 		return false;
 	}
 
@@ -367,12 +384,14 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 	info.host = ctx->host;
 	info.enable_dualsense = ctx->enable_dualsense;
 	info.enable_idr_on_fec_failure = true;
+	info.video_profile_auto_downgrade = true;
+	info.packet_loss_max = 0.05;
 
 	if (!decode_key_field(ctx->regist_key_str, (uint8_t *)info.regist_key,
 			      sizeof(info.regist_key))) {
 		blog(LOG_WARNING,
 		     "[obs-chiaki-ng] Registration key missing or invalid (expected 16-byte ASCII or Base64).");
-		pthread_mutex_unlock(&ctx->state_mutex);
+		chiaki_mutex_unlock(&ctx->state_mutex);
 		return false;
 	}
 
@@ -409,7 +428,7 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 	if (err != CHIAKI_ERR_SUCCESS) {
 		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to init FFmpeg decoder: %s",
 		     chiaki_error_string(err));
-		pthread_mutex_unlock(&ctx->state_mutex);
+		chiaki_mutex_unlock(&ctx->state_mutex);
 		return false;
 	}
 	ctx->video_decoder_initialized = true;
@@ -419,7 +438,7 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 	ctx->opus_decoder_initialized = true;
 
 	if (ctx->dump_raw && ctx->dump_raw_path && ctx->dump_raw_path[0]) {
-		pthread_mutex_lock(&ctx->dump_mutex);
+		chiaki_mutex_lock(&ctx->dump_mutex);
 		ctx->dump_file = fopen(ctx->dump_raw_path, "wb");
 		if (!ctx->dump_file)
 			blog(LOG_WARNING, "[obs-chiaki-ng] Failed to open raw bitstream path: %s",
@@ -427,14 +446,14 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 		else
 			blog(LOG_INFO, "[obs-chiaki-ng] Recording raw bitstream to: %s",
 			     ctx->dump_raw_path);
-		pthread_mutex_unlock(&ctx->dump_mutex);
+		chiaki_mutex_unlock(&ctx->dump_mutex);
 	}
 
 	err = chiaki_session_init(&ctx->session, &info, &ctx->log);
 	if (err != CHIAKI_ERR_SUCCESS) {
 		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to init Chiaki session: %s",
 		     chiaki_error_string(err));
-		pthread_mutex_unlock(&ctx->state_mutex);
+		chiaki_mutex_unlock(&ctx->state_mutex);
 		stop_stream(ctx);
 		return false;
 	}
@@ -451,13 +470,13 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 	if (err != CHIAKI_ERR_SUCCESS) {
 		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to start Chiaki session: %s",
 		     chiaki_error_string(err));
-		pthread_mutex_unlock(&ctx->state_mutex);
+		chiaki_mutex_unlock(&ctx->state_mutex);
 		stop_stream(ctx);
 		return false;
 	}
 
 	ctx->running = true;
-	pthread_mutex_unlock(&ctx->state_mutex);
+	chiaki_mutex_unlock(&ctx->state_mutex);
 	return true;
 }
 
@@ -497,8 +516,8 @@ static void *chiaki_obs_create(obs_data_t *settings, obs_source_t *source)
 {
 	chiaki_obs_source_t *ctx = bzalloc(sizeof(chiaki_obs_source_t));
 	ctx->source = source;
-	pthread_mutex_init(&ctx->state_mutex, NULL);
-	pthread_mutex_init(&ctx->dump_mutex, NULL);
+	chiaki_mutex_init(&ctx->state_mutex, false);
+	chiaki_mutex_init(&ctx->dump_mutex, false);
 	chiaki_log_init(&ctx->log, CHIAKI_LOG_ALL, chiaki_obs_log_cb, ctx);
 
 	read_settings(ctx, settings);
@@ -521,8 +540,8 @@ static void chiaki_obs_destroy(void *data)
 	bfree(ctx->hw_decoder);
 	bfree(ctx->dump_raw_path);
 
-	pthread_mutex_destroy(&ctx->state_mutex);
-	pthread_mutex_destroy(&ctx->dump_mutex);
+	chiaki_mutex_fini(&ctx->state_mutex);
+	chiaki_mutex_fini(&ctx->dump_mutex);
 	bfree(ctx);
 }
 
@@ -552,8 +571,8 @@ static void chiaki_obs_get_defaults(obs_data_t *defaults)
 typedef struct discover_ctx {
 	char discovered_host[256];
 	bool found;
-	pthread_mutex_t mutex;
-	pthread_cond_t cond;
+	ChiakiMutex mutex;
+	ChiakiCond cond;
 } discover_ctx_t;
 
 static void on_discover_host(ChiakiDiscoveryHost *host, void *user)
@@ -564,14 +583,14 @@ static void on_discover_host(ChiakiDiscoveryHost *host, void *user)
 	blog(LOG_INFO, "[obs-chiaki-ng] Discovered %s (%s) at %s",
 	     host->host_name ? host->host_name : "PlayStation",
 	     chiaki_discovery_host_is_ps5(host) ? "PS5" : "PS4", host->host_addr);
-	pthread_mutex_lock(&dctx->mutex);
+	chiaki_mutex_lock(&dctx->mutex);
 	if (!dctx->found) {
 		snprintf(dctx->discovered_host, sizeof(dctx->discovered_host), "%s",
 			 host->host_addr);
 		dctx->found = true;
-		pthread_cond_signal(&dctx->cond);
+		chiaki_cond_signal(&dctx->cond);
 	}
-	pthread_mutex_unlock(&dctx->mutex);
+	chiaki_mutex_unlock(&dctx->mutex);
 }
 
 static bool btn_discover_cb(obs_properties_t *props, obs_property_t *property, void *data)
@@ -586,13 +605,33 @@ static bool btn_discover_cb(obs_properties_t *props, obs_property_t *property, v
 
 	discover_ctx_t dctx;
 	memset(&dctx, 0, sizeof(dctx));
-	pthread_mutex_init(&dctx.mutex, NULL);
-	pthread_cond_init(&dctx.cond, NULL);
+	chiaki_mutex_init(&dctx.mutex, false);
+	chiaki_cond_init(&dctx.cond);
 
 	ChiakiDiscoveryThread dthread;
 	if (chiaki_discovery_thread_start_oneshot(&dthread, &discovery, on_discover_host, &dctx) ==
 	    CHIAKI_ERR_SUCCESS) {
-		os_sleep_ms(1200);
+		struct sockaddr_in bcast;
+		memset(&bcast, 0, sizeof(bcast));
+		bcast.sin_family = AF_INET;
+		bcast.sin_addr.s_addr = INADDR_BROADCAST;
+
+		ChiakiDiscoveryPacket pkt_ps5 = {0};
+		pkt_ps5.cmd = CHIAKI_DISCOVERY_CMD_SRCH;
+		pkt_ps5.protocol_version = CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS5;
+		bcast.sin_port = htons(CHIAKI_DISCOVERY_PORT_PS5);
+		chiaki_discovery_send(&discovery, &pkt_ps5, (struct sockaddr *)&bcast, sizeof(bcast));
+
+		ChiakiDiscoveryPacket pkt_ps4 = {0};
+		pkt_ps4.cmd = CHIAKI_DISCOVERY_CMD_SRCH;
+		pkt_ps4.protocol_version = CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS4;
+		bcast.sin_port = htons(CHIAKI_DISCOVERY_PORT_PS4);
+		chiaki_discovery_send(&discovery, &pkt_ps4, (struct sockaddr *)&bcast, sizeof(bcast));
+
+		chiaki_mutex_lock(&dctx.mutex);
+		if (!dctx.found)
+			chiaki_cond_timedwait(&dctx.cond, &dctx.mutex, 1500);
+		chiaki_mutex_unlock(&dctx.mutex);
 		chiaki_discovery_thread_stop(&dthread);
 	}
 	chiaki_discovery_fini(&discovery);
@@ -603,8 +642,8 @@ static bool btn_discover_cb(obs_properties_t *props, obs_property_t *property, v
 		obs_data_release(settings);
 	}
 
-	pthread_mutex_destroy(&dctx.mutex);
-	pthread_cond_destroy(&dctx.cond);
+	chiaki_cond_fini(&dctx.cond);
+	chiaki_mutex_fini(&dctx.mutex);
 	return dctx.found;
 }
 
@@ -612,21 +651,21 @@ typedef struct regist_sync_ctx {
 	bool done;
 	bool success;
 	ChiakiRegisteredHost host;
-	pthread_mutex_t mutex;
-	pthread_cond_t cond;
+	ChiakiMutex mutex;
+	ChiakiCond cond;
 } regist_sync_ctx_t;
 
 static void on_regist_event(ChiakiRegistEvent *event, void *user)
 {
 	regist_sync_ctx_t *rctx = (regist_sync_ctx_t *)user;
-	pthread_mutex_lock(&rctx->mutex);
+	chiaki_mutex_lock(&rctx->mutex);
 	if (event->type == CHIAKI_REGIST_EVENT_TYPE_FINISHED_SUCCESS && event->registered_host) {
 		rctx->host = *event->registered_host;
 		rctx->success = true;
 	}
 	rctx->done = true;
-	pthread_cond_signal(&rctx->cond);
-	pthread_mutex_unlock(&rctx->mutex);
+	chiaki_cond_signal(&rctx->cond);
+	chiaki_mutex_unlock(&rctx->mutex);
 }
 
 static bool btn_register_cb(obs_properties_t *props, obs_property_t *property, void *data)
@@ -659,16 +698,16 @@ static bool btn_register_cb(obs_properties_t *props, obs_property_t *property, v
 
 	regist_sync_ctx_t rctx;
 	memset(&rctx, 0, sizeof(rctx));
-	pthread_mutex_init(&rctx.mutex, NULL);
-	pthread_cond_init(&rctx.cond, NULL);
+	chiaki_mutex_init(&rctx.mutex, false);
+	chiaki_cond_init(&rctx.cond);
 
 	ChiakiRegist regist;
 	if (chiaki_regist_start(&regist, &ctx->log, &rinfo, on_regist_event, &rctx) ==
 	    CHIAKI_ERR_SUCCESS) {
-		pthread_mutex_lock(&rctx.mutex);
+		chiaki_mutex_lock(&rctx.mutex);
 		while (!rctx.done)
-			pthread_cond_wait(&rctx.cond, &rctx.mutex);
-		pthread_mutex_unlock(&rctx.mutex);
+			chiaki_cond_wait(&rctx.cond, &rctx.mutex);
+		chiaki_mutex_unlock(&rctx.mutex);
 		chiaki_regist_fini(&regist);
 	}
 
@@ -689,11 +728,158 @@ static bool btn_register_cb(obs_properties_t *props, obs_property_t *property, v
 		blog(LOG_ERROR, "[obs-chiaki-ng] Console registration failed.");
 	}
 
-	pthread_mutex_destroy(&rctx.mutex);
-	pthread_cond_destroy(&rctx.cond);
+	chiaki_cond_fini(&rctx.cond);
+	chiaki_mutex_fini(&rctx.mutex);
 	obs_data_release(settings);
 	return updated;
 }
+
+#ifdef _WIN32
+static bool read_reg_qbytearray(HKEY hKey, const wchar_t *name, uint8_t *out, size_t expected_len)
+{
+	BYTE buf[512];
+	DWORD buf_bytes = sizeof(buf);
+	DWORD type = 0;
+	if (RegQueryValueExW(hKey, name, NULL, &type, buf, &buf_bytes) != ERROR_SUCCESS)
+		return false;
+
+	if (type == REG_BINARY && buf_bytes == expected_len) {
+		memcpy(out, buf, expected_len);
+		return true;
+	}
+
+	/* Qt6 QSettings writes QByteArray as UTF-16LE "@ByteArray(<chars>)" in REG_BINARY or REG_SZ */
+	if (buf_bytes >= sizeof(wchar_t) * 12 && (buf_bytes % sizeof(wchar_t)) == 0) {
+		const wchar_t *wstr = (const wchar_t *)buf;
+		size_t wlen = buf_bytes / sizeof(wchar_t);
+		while (wlen > 0 && wstr[wlen - 1] == L'\0')
+			wlen--;
+		const wchar_t prefix[] = L"@ByteArray(";
+		size_t plen = 11;
+		if (wlen == plen + expected_len + 1 &&
+		    wcsncmp(wstr, prefix, plen) == 0 &&
+		    wstr[wlen - 1] == L')') {
+			for (size_t i = 0; i < expected_len; i++)
+				out[i] = (uint8_t)(wstr[plen + i] & 0xFF);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool btn_import_chiaki_cb(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+	obs_data_t *settings = obs_source_get_settings(ctx->source);
+	bool updated = false;
+
+	HKEY hHostKey = NULL;
+	if (RegOpenKeyExW(HKEY_CURRENT_USER,
+			  L"Software\\Chiaki\\Chiaki\\registered_hosts\\1", 0,
+			  KEY_READ, &hHostKey) == ERROR_SUCCESS) {
+		uint8_t regist_key[CHIAKI_SESSION_AUTH_SIZE] = {0};
+		if (read_reg_qbytearray(hHostKey, L"rp_regist_key", regist_key,
+					sizeof(regist_key))) {
+			char b64[64] = {0};
+			chiaki_base64_encode(regist_key, sizeof(regist_key), b64, sizeof(b64));
+			obs_data_set_string(settings, S_REGIST_KEY, b64);
+			updated = true;
+		}
+
+		uint8_t rp_key[0x10] = {0};
+		if (read_reg_qbytearray(hHostKey, L"rp_key", rp_key, sizeof(rp_key))) {
+			char b64[64] = {0};
+			chiaki_base64_encode(rp_key, sizeof(rp_key), b64, sizeof(b64));
+			obs_data_set_string(settings, S_MORNING_KEY, b64);
+			updated = true;
+		}
+
+		DWORD target = 0;
+		DWORD sz = sizeof(target);
+		if (RegQueryValueExW(hHostKey, L"target", NULL, NULL, (LPBYTE)&target, &sz) ==
+		    ERROR_SUCCESS) {
+			obs_data_set_bool(settings, S_IS_PS5, target >= CHIAKI_TARGET_PS5_UNKNOWN);
+		}
+		RegCloseKey(hHostKey);
+	} else {
+		blog(LOG_WARNING,
+		     "[obs-chiaki-ng] No registered_hosts\\1 found in HKCU\\Software\\Chiaki\\Chiaki");
+	}
+
+	HKEY hSettingsKey = NULL;
+	if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Chiaki\\Chiaki\\settings", 0, KEY_READ,
+			  &hSettingsKey) == ERROR_SUCCESS) {
+		char buf[256] = {0};
+		DWORD sz = sizeof(buf) - 1;
+		if (RegQueryValueExA(hSettingsKey, "psn_account_id", NULL, NULL, (LPBYTE)buf,
+				     &sz) == ERROR_SUCCESS &&
+		    buf[0]) {
+			obs_data_set_string(settings, S_PSN_ACCOUNT_ID, buf);
+		}
+
+		memset(buf, 0, sizeof(buf));
+		sz = sizeof(buf) - 1;
+		if (RegQueryValueExA(hSettingsKey, "codec_local_ps5", NULL, NULL, (LPBYTE)buf,
+				     &sz) == ERROR_SUCCESS) {
+			if (strcmp(buf, "h265_hdr") == 0)
+				obs_data_set_int(settings, S_CODEC, CHIAKI_CODEC_H265_HDR);
+			else if (strcmp(buf, "h265") == 0)
+				obs_data_set_int(settings, S_CODEC, CHIAKI_CODEC_H265);
+			else if (strcmp(buf, "h264") == 0)
+				obs_data_set_int(settings, S_CODEC, CHIAKI_CODEC_H264);
+		}
+
+		DWORD dw = 0;
+		sz = sizeof(dw);
+		if (RegQueryValueExA(hSettingsKey, "bitrate_local_ps5", NULL, NULL, (LPBYTE)&dw,
+				     &sz) == ERROR_SUCCESS &&
+		    dw >= 2000) {
+			obs_data_set_int(settings, S_BITRATE, dw);
+		}
+
+		sz = sizeof(dw);
+		if (RegQueryValueExA(hSettingsKey, "fps_local_ps5", NULL, NULL, (LPBYTE)&dw, &sz) ==
+		    ERROR_SUCCESS) {
+			if (dw == 30 || dw == 60)
+				obs_data_set_int(settings, S_FPS, dw);
+		}
+
+		memset(buf, 0, sizeof(buf));
+		sz = sizeof(buf) - 1;
+		if (RegQueryValueExA(hSettingsKey, "resolution_local_ps5", NULL, NULL, (LPBYTE)buf,
+				     &sz) == ERROR_SUCCESS) {
+			if (strcmp(buf, "1080p") == 0)
+				obs_data_set_int(settings, S_RESOLUTION,
+						 CHIAKI_VIDEO_RESOLUTION_PRESET_1080p);
+			else if (strcmp(buf, "720p") == 0)
+				obs_data_set_int(settings, S_RESOLUTION,
+						 CHIAKI_VIDEO_RESOLUTION_PRESET_720p);
+			else if (strcmp(buf, "540p") == 0)
+				obs_data_set_int(settings, S_RESOLUTION,
+						 CHIAKI_VIDEO_RESOLUTION_PRESET_540p);
+			else if (strcmp(buf, "360p") == 0)
+				obs_data_set_int(settings, S_RESOLUTION,
+						 CHIAKI_VIDEO_RESOLUTION_PRESET_360p);
+		}
+		RegCloseKey(hSettingsKey);
+	}
+
+	obs_data_release(settings);
+	/* Also auto-discover console IP on LAN if currently empty */
+	settings = obs_source_get_settings(ctx->source);
+	const char *cur_host = obs_data_get_string(settings, S_HOST);
+	bool need_discover = (!cur_host || !cur_host[0]);
+	obs_data_release(settings);
+	if (need_discover) {
+		if (btn_discover_cb(props, property, data))
+			updated = true;
+	}
+
+	if (updated)
+		blog(LOG_INFO, "[obs-chiaki-ng] Imported settings from chiaki-ng registry!");
+	return updated;
+}
+#endif
 
 static bool btn_connect_cb(obs_properties_t *props, obs_property_t *property, void *data)
 {
@@ -735,6 +921,10 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 	obs_properties_add_int(props, S_REGIST_PIN, obs_module_text("RegistPin"), 0, 99999999, 1);
 	obs_properties_add_button(props, "register_btn", obs_module_text("RegisterButton"),
 				  btn_register_cb);
+#ifdef _WIN32
+	obs_properties_add_button(props, "import_chiaki_btn",
+				  obs_module_text("ImportChiakiButton"), btn_import_chiaki_cb);
+#endif
 
 	obs_property_t *res = obs_properties_add_list(
 		props, S_RESOLUTION, obs_module_text("Resolution"), OBS_COMBO_TYPE_LIST,

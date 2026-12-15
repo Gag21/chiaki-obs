@@ -30,6 +30,9 @@ if(WIN32)
 	set_target_properties(obs-chiaki-ng PROPERTIES
 		SUFFIX ".dll"
 	)
+	if(MINGW)
+		target_link_options(obs-chiaki-ng PRIVATE -static-libgcc)
+	endif()
 endif()
 
 install(TARGETS obs-chiaki-ng

@@ -131,13 +131,6 @@ endif()
 add_dependencies(chiaki-lib chiaki-pb)
 set_target_properties(chiaki-lib PROPERTIES OUTPUT_NAME chiaki)
 
-if(WIN32)
-	target_link_libraries(chiaki-lib wsock32 ws2_32 bcrypt iphlpapi)
-	if(NOT CHIAKI_LIB_ENABLE_MBEDTLS)
-		target_link_libraries(chiaki-lib crypt32)
-	endif()
-endif()
-
 if(APPLE AND NOT IOS AND NOT TVOS)
 	target_link_libraries(chiaki-lib "-framework CoreServices")
 endif()
@@ -218,6 +211,13 @@ endif()
 
 if(CHIAKI_LIB_ENABLE_OPUS)
 	target_link_libraries(chiaki-lib ${Opus_LIBRARIES})
+endif()
+
+if(WIN32)
+	target_link_libraries(chiaki-lib wsock32 ws2_32 bcrypt iphlpapi)
+	if(NOT CHIAKI_LIB_ENABLE_MBEDTLS)
+		target_link_libraries(chiaki-lib crypt32)
+	endif()
 endif()
 
 #set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fanalyzer")
