@@ -45,7 +45,7 @@ cmake -B build -G Ninja `
   -DCHIAKI_ENABLE_OBS_PLUGIN=ON
 cmake --build build --target obs-chiaki-ng
 ```
-Copy `obs-chiaki-ng.dll` into `C:\Program Files\obs-studio\obs-plugins\64bit\` (or `%APPDATA%\obs-studio\plugins\obs-chiaki-ng\bin\64bit\`) and `obs-plugin/data/` into `obs-plugins/obs-chiaki-ng/` data folder.
+Copy `obs-chiaki-ng.dll` (and its dependent `avcodec-63.dll`, `avutil-61.dll`, `swresample-7.dll`, `libwinpthread-1.dll` if not statically linked) into `C:\ProgramData\obs-studio\plugins\obs-chiaki-ng\` and `obs-plugin/data/` into `C:\ProgramData\obs-studio\plugins\obs-chiaki-ng\data\`.
 
 ## Usage in OBS Studio
 1. Add a new source → **PlayStation Remote Play (chiaki-ng)**.
