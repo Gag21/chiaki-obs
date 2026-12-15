@@ -60,20 +60,29 @@ typedef struct chiaki_obs_source {
 	ChiakiLog log;
 
 	ChiakiMutex state_mutex;
+	ChiakiMutex session_ctrl_mutex;
 	ChiakiCond reconnect_cond;
 	ChiakiThread reconnect_thread;
 	bool reconnect_thread_started;
 	bool destroying_source;
+	bool worker_starting;
+	bool restart_requested;
+	bool stop_requested;
+	uint64_t restart_due_ns;
+	atomic_bool destroying;
 	atomic_bool want_connected;
 	atomic_bool running;
 	atomic_bool connected;
 	atomic_ullong last_disconnect_ns;
+	atomic_ullong last_rx_ns;
 
 	ChiakiSession session;
 	bool session_initialized;
+	bool session_stop_callable;
 
 	ChiakiMutex decoder_mutex;
 	ChiakiFfmpegDecoder *video_decoder;
+	ChiakiCodec active_codec;
 	bool waiting_for_idr;
 	int idr_skip_count;
 	AVFrame *sw_frame;
@@ -232,9 +241,13 @@ static void on_video_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
 	uint64_t now_ns = os_gettime_ns();
 	if (ctx->video_start_ns == 0)
 		ctx->video_start_ns = now_ns;
-	uint64_t ts = (cframe.pts > 0.0)
-			      ? (ctx->video_start_ns + (uint64_t)(cframe.pts * 1000000000.0))
-			      : ctx->video_start_ns;
+	uint64_t pts_ns = (cframe.pts > 0.0) ? (uint64_t)(cframe.pts * 1000000000.0) : 0;
+	uint64_t ts = ctx->video_start_ns + pts_ns;
+	if ((now_ns > ts && (now_ns - ts) > 250000000ULL) ||
+	    (ts > now_ns && (ts - now_ns) > 250000000ULL)) {
+		ctx->video_start_ns = (now_ns >= pts_ns) ? (now_ns - pts_ns) : 0;
+		ts = ctx->video_start_ns + pts_ns;
+	}
 	if (ts <= ctx->last_video_ts_ns)
 		ts = ctx->last_video_ts_ns + 1;
 	ctx->last_video_ts_ns = ts;
@@ -355,10 +368,14 @@ static bool on_video_sample(uint8_t *buf, size_t buf_size, int32_t frames_lost,
 			    bool frame_recovered, void *user)
 {
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
+	atomic_store(&ctx->last_rx_ns, (unsigned long long)os_gettime_ns());
+
 	bool has_params = false;
 	bool has_idr = false;
-	inspect_and_cache_annexb(ctx, buf, buf_size, (ChiakiCodec)ctx->codec, &has_params,
-				 &has_idr);
+	bool ret = true;
+
+	chiaki_mutex_lock(&ctx->decoder_mutex);
+	inspect_and_cache_annexb(ctx, buf, buf_size, ctx->active_codec, &has_params, &has_idr);
 
 	chiaki_mutex_lock(&ctx->dump_mutex);
 	if (ctx->dump_file && buf && buf_size > 0) {
@@ -371,8 +388,6 @@ static bool on_video_sample(uint8_t *buf, size_t buf_size, int32_t frames_lost,
 	}
 	chiaki_mutex_unlock(&ctx->dump_mutex);
 
-	bool ret = true;
-	chiaki_mutex_lock(&ctx->decoder_mutex);
 	if (ctx->video_decoder) {
 		bool prepend_params = false;
 		if (ctx->waiting_for_idr) {
@@ -424,6 +439,9 @@ static void on_audio_frame(int16_t *buf, size_t samples_count, void *user)
 	if (!buf || samples_count == 0 || ctx->audio_rate == 0)
 		return;
 
+	uint64_t now_ns = os_gettime_ns();
+	atomic_store(&ctx->last_rx_ns, (unsigned long long)now_ns);
+
 	struct obs_source_audio audio;
 	memset(&audio, 0, sizeof(audio));
 	audio.data[0] = (const uint8_t *)buf;
@@ -433,14 +451,19 @@ static void on_audio_frame(int16_t *buf, size_t samples_count, void *user)
 	audio.samples_per_sec = ctx->audio_rate;
 
 	if (atomic_load(&ctx->low_latency_audio)) {
-		audio.timestamp = os_gettime_ns();
+		audio.timestamp = now_ns;
 	} else {
-		if (atomic_exchange(&ctx->reset_audio_clock, false) || ctx->audio_start_ns == 0) {
-			ctx->audio_start_ns = os_gettime_ns();
+		uint64_t expected_ts =
+			ctx->audio_start_ns +
+			(ctx->audio_samples_total * 1000000000ULL) / ctx->audio_rate;
+		if (atomic_exchange(&ctx->reset_audio_clock, false) || ctx->audio_start_ns == 0 ||
+		    (now_ns > expected_ts && (now_ns - expected_ts) > 250000000ULL) ||
+		    (expected_ts > now_ns && (expected_ts - now_ns) > 250000000ULL)) {
+			ctx->audio_start_ns = now_ns;
 			ctx->audio_samples_total = 0;
+			expected_ts = now_ns;
 		}
-		audio.timestamp = ctx->audio_start_ns +
-				  (ctx->audio_samples_total * 1000000000ULL) / ctx->audio_rate;
+		audio.timestamp = expected_ts;
 		ctx->audio_samples_total += samples_count;
 	}
 
@@ -453,6 +476,7 @@ static void on_session_event(ChiakiEvent *event, void *user)
 	switch (event->type) {
 	case CHIAKI_EVENT_CONNECTED:
 		blog(LOG_INFO, "[chiaki-obs] Connected to console!");
+		atomic_store(&ctx->last_rx_ns, (unsigned long long)os_gettime_ns());
 		atomic_store(&ctx->connected, true);
 		break;
 	case CHIAKI_EVENT_QUIT:
@@ -462,7 +486,9 @@ static void on_session_event(ChiakiEvent *event, void *user)
 		atomic_store(&ctx->last_disconnect_ns, (unsigned long long)os_gettime_ns());
 		atomic_store(&ctx->connected, false);
 		atomic_store(&ctx->running, false);
-		obs_source_output_video(ctx->source, NULL);
+		if (!atomic_load(&ctx->destroying))
+			obs_source_output_video(ctx->source, NULL);
+		chiaki_cond_signal(&ctx->reconnect_cond);
 		break;
 	case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
 		blog(LOG_WARNING, "[chiaki-obs] Console requested login PIN");
@@ -490,10 +516,88 @@ static bool decode_key_field(const char *str, uint8_t *out, size_t out_len)
 	return false;
 }
 
-static void stop_stream_locked(chiaki_obs_source_t *ctx)
+typedef struct chiaki_connect_cfg {
+	char *host;
+	bool is_ps5;
+	char *regist_key_str;
+	char *morning_key_str;
+	char *psn_account_id_str;
+	int resolution_preset;
+	int fps_preset;
+	int codec;
+	int bitrate_kbps;
+	char *hw_decoder;
+	int cpu_threads;
+	bool wake_on_connect;
+	bool enable_dualsense;
+	bool disable_bitrate_downgrade;
+	int packet_loss_max_pct;
+	bool disable_res_downgrade;
+	bool dump_raw;
+	char *dump_raw_path;
+	bool low_latency_audio;
+} chiaki_connect_cfg_t;
+
+static void free_connect_cfg(chiaki_connect_cfg_t *cfg)
 {
-	if (ctx->session_initialized) {
+	bfree(cfg->host);
+	bfree(cfg->regist_key_str);
+	bfree(cfg->morning_key_str);
+	bfree(cfg->psn_account_id_str);
+	bfree(cfg->hw_decoder);
+	bfree(cfg->dump_raw_path);
+	memset(cfg, 0, sizeof(*cfg));
+}
+
+static chiaki_connect_cfg_t snapshot_cfg_locked(const chiaki_obs_source_t *ctx)
+{
+	chiaki_connect_cfg_t cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.host = bstrdup(ctx->host ? ctx->host : "");
+	cfg.is_ps5 = ctx->is_ps5;
+	cfg.regist_key_str = bstrdup(ctx->regist_key_str ? ctx->regist_key_str : "");
+	cfg.morning_key_str = bstrdup(ctx->morning_key_str ? ctx->morning_key_str : "");
+	cfg.psn_account_id_str = bstrdup(ctx->psn_account_id_str ? ctx->psn_account_id_str : "");
+	cfg.resolution_preset = ctx->resolution_preset;
+	cfg.fps_preset = ctx->fps_preset;
+	cfg.codec = ctx->codec;
+	cfg.bitrate_kbps = ctx->bitrate_kbps;
+	cfg.hw_decoder = bstrdup(ctx->hw_decoder ? ctx->hw_decoder : "none");
+	cfg.cpu_threads = ctx->cpu_threads;
+	cfg.wake_on_connect = ctx->wake_on_connect;
+	cfg.enable_dualsense = ctx->enable_dualsense;
+	cfg.disable_bitrate_downgrade = ctx->disable_bitrate_downgrade;
+	cfg.packet_loss_max_pct = ctx->packet_loss_max_pct;
+	cfg.disable_res_downgrade = ctx->disable_res_downgrade;
+	cfg.dump_raw = ctx->dump_raw;
+	cfg.dump_raw_path = bstrdup(ctx->dump_raw_path ? ctx->dump_raw_path : "");
+	cfg.low_latency_audio = atomic_load(&ctx->low_latency_audio);
+	return cfg;
+}
+
+static bool is_cfg_connectable_locked(const chiaki_obs_source_t *ctx)
+{
+	uint8_t dummy[CHIAKI_SESSION_AUTH_SIZE];
+	return ctx->host && ctx->host[0] &&
+	       decode_key_field(ctx->regist_key_str, dummy, sizeof(dummy));
+}
+
+/* Signal an in-flight session to stop without blocking on chiaki_session_join(). */
+static void request_active_session_stop(chiaki_obs_source_t *ctx)
+{
+	chiaki_mutex_lock(&ctx->session_ctrl_mutex);
+	if (ctx->session_stop_callable) {
+		ctx->session_stop_callable = false;
 		chiaki_session_stop(&ctx->session);
+	}
+	chiaki_mutex_unlock(&ctx->session_ctrl_mutex);
+}
+
+static void stop_stream_worker(chiaki_obs_source_t *ctx)
+{
+	request_active_session_stop(ctx);
+
+	if (ctx->session_initialized) {
 		chiaki_session_join(&ctx->session);
 		chiaki_session_fini(&ctx->session);
 		ctx->session_initialized = false;
@@ -506,6 +610,7 @@ static void stop_stream_locked(chiaki_obs_source_t *ctx)
 	ctx->sw_frame = NULL;
 	ctx->waiting_for_idr = false;
 	ctx->idr_skip_count = 0;
+	ctx->param_sets_size = 0;
 	chiaki_mutex_unlock(&ctx->decoder_mutex);
 
 	if (old_dec) {
@@ -528,23 +633,16 @@ static void stop_stream_locked(chiaki_obs_source_t *ctx)
 	ctx->dump_waiting_for_idr = false;
 	chiaki_mutex_unlock(&ctx->dump_mutex);
 
-	ctx->param_sets_size = 0;
-
 	atomic_store(&ctx->running, false);
 	atomic_store(&ctx->connected, false);
+	atomic_store(&ctx->last_rx_ns, 0);
 	ctx->video_start_ns = 0;
 	ctx->last_video_ts_ns = 0;
 	atomic_store(&ctx->reset_audio_clock, true);
 	ctx->audio_start_ns = 0;
 	ctx->audio_samples_total = 0;
-	obs_source_output_video(ctx->source, NULL);
-}
-
-static void stop_stream(chiaki_obs_source_t *ctx)
-{
-	chiaki_mutex_lock(&ctx->state_mutex);
-	stop_stream_locked(ctx);
-	chiaki_mutex_unlock(&ctx->state_mutex);
+	if (!atomic_load(&ctx->destroying))
+		obs_source_output_video(ctx->source, NULL);
 }
 
 static bool str_eq(const char *a, const char *b)
@@ -552,11 +650,10 @@ static bool str_eq(const char *a, const char *b)
 	return strcmp(a ? a : "", b ? b : "") == 0;
 }
 
-static double compute_packet_loss_max(const chiaki_obs_source_t *ctx)
+static double compute_packet_loss_max_vals(bool disable_downgrade, int pct)
 {
-	if (ctx->disable_bitrate_downgrade)
+	if (disable_downgrade)
 		return 0.0;
-	int pct = ctx->packet_loss_max_pct;
 	if (pct < 0)
 		pct = 0;
 	if (pct > 100)
@@ -570,11 +667,14 @@ static void apply_low_latency_audio(chiaki_obs_source_t *ctx, bool enabled)
 	obs_source_set_async_decoupled(ctx->source, enabled);
 	atomic_store(&ctx->low_latency_audio, enabled);
 	atomic_store(&ctx->reset_audio_clock, true);
-	if (ctx->session_initialized)
+	chiaki_mutex_lock(&ctx->session_ctrl_mutex);
+	if (ctx->session_stop_callable)
 		chiaki_session_set_low_latency_audio(&ctx->session, enabled);
+	chiaki_mutex_unlock(&ctx->session_ctrl_mutex);
 }
 
-static bool open_dump_file_locked(chiaki_obs_source_t *ctx, bool mid_stream)
+static bool open_dump_file_cfg(chiaki_obs_source_t *ctx, bool mid_stream, bool dump_raw,
+			       const char *dump_raw_path)
 {
 	bool opened = false;
 	chiaki_mutex_lock(&ctx->dump_mutex);
@@ -583,15 +683,15 @@ static bool open_dump_file_locked(chiaki_obs_source_t *ctx, bool mid_stream)
 		ctx->dump_file = NULL;
 	}
 	ctx->dump_waiting_for_idr = false;
-	if (ctx->dump_raw && ctx->dump_raw_path && ctx->dump_raw_path[0]) {
-		ctx->dump_file = os_fopen(ctx->dump_raw_path, "wb");
+	if (dump_raw && dump_raw_path && dump_raw_path[0]) {
+		ctx->dump_file = os_fopen(dump_raw_path, "wb");
 		if (!ctx->dump_file) {
 			blog(LOG_WARNING, "[chiaki-obs] Failed to open raw bitstream path: %s",
-			     ctx->dump_raw_path);
+			     dump_raw_path);
 		} else {
 			ctx->dump_waiting_for_idr = mid_stream;
 			blog(LOG_INFO, "[chiaki-obs] Recording raw bitstream to: %s",
-			     ctx->dump_raw_path);
+			     dump_raw_path);
 			opened = true;
 		}
 	}
@@ -618,22 +718,24 @@ static const char *normalize_hw_decoder(const char *val)
 	return val;
 }
 
-static ChiakiFfmpegDecoder *create_video_decoder(chiaki_obs_source_t *ctx)
+static ChiakiFfmpegDecoder *create_video_decoder_cfg(chiaki_obs_source_t *ctx, ChiakiCodec codec,
+						     int fps_preset, const char *hw_decoder_str,
+						     int cpu_threads)
 {
-	const char *hw_name = normalize_hw_decoder(ctx->hw_decoder);
-	int fps = (ctx->fps_preset == CHIAKI_VIDEO_FPS_PRESET_30) ? 30 : 60;
+	const char *hw_name = normalize_hw_decoder(hw_decoder_str);
+	int fps = (fps_preset == CHIAKI_VIDEO_FPS_PRESET_30) ? 30 : 60;
 
 	ChiakiFfmpegDecoder *dec = bzalloc(sizeof(ChiakiFfmpegDecoder));
 	ChiakiErrorCode err = chiaki_ffmpeg_decoder_init_threads(
-		dec, &ctx->log, (ChiakiCodec)ctx->codec, fps, hw_name, NULL,
-		hw_name ? 1 : ctx->cpu_threads, on_video_frame_available, ctx);
+		dec, &ctx->log, codec, fps, hw_name, NULL,
+		hw_name ? 1 : cpu_threads, on_video_frame_available, ctx);
 	if (err != CHIAKI_ERR_SUCCESS && hw_name != NULL) {
 		blog(LOG_WARNING,
 		     "[chiaki-obs] Hardware decoder '%s' unavailable, falling back to software decoder.",
 		     hw_name);
 		err = chiaki_ffmpeg_decoder_init_threads(
-			dec, &ctx->log, (ChiakiCodec)ctx->codec, fps, NULL, NULL,
-			ctx->cpu_threads, on_video_frame_available, ctx);
+			dec, &ctx->log, codec, fps, NULL, NULL,
+			cpu_threads, on_video_frame_available, ctx);
 	}
 	if (err != CHIAKI_ERR_SUCCESS) {
 		blog(LOG_ERROR, "[chiaki-obs] Failed to init FFmpeg decoder: %s",
@@ -644,9 +746,10 @@ static ChiakiFfmpegDecoder *create_video_decoder(chiaki_obs_source_t *ctx)
 	return dec;
 }
 
-static bool init_video_decoder_locked(chiaki_obs_source_t *ctx)
+static bool init_video_decoder_cfg(chiaki_obs_source_t *ctx, const chiaki_connect_cfg_t *cfg)
 {
-	ChiakiFfmpegDecoder *new_dec = create_video_decoder(ctx);
+	ChiakiFfmpegDecoder *new_dec = create_video_decoder_cfg(
+		ctx, (ChiakiCodec)cfg->codec, cfg->fps_preset, cfg->hw_decoder, cfg->cpu_threads);
 	if (!new_dec)
 		return false;
 
@@ -654,6 +757,7 @@ static bool init_video_decoder_locked(chiaki_obs_source_t *ctx)
 	ChiakiFfmpegDecoder *old_dec = ctx->video_decoder;
 	AVFrame *old_sw = ctx->sw_frame;
 	ctx->video_decoder = new_dec;
+	ctx->active_codec = (ChiakiCodec)cfg->codec;
 	ctx->sw_frame = NULL;
 	chiaki_mutex_unlock(&ctx->decoder_mutex);
 
@@ -666,9 +770,11 @@ static bool init_video_decoder_locked(chiaki_obs_source_t *ctx)
 	return true;
 }
 
-static bool swap_video_decoder_locked(chiaki_obs_source_t *ctx)
+static bool swap_video_decoder_live(chiaki_obs_source_t *ctx, int codec, int fps_preset,
+				    const char *hw_decoder_str, int cpu_threads)
 {
-	ChiakiFfmpegDecoder *new_dec = create_video_decoder(ctx);
+	ChiakiFfmpegDecoder *new_dec = create_video_decoder_cfg(
+		ctx, (ChiakiCodec)codec, fps_preset, hw_decoder_str, cpu_threads);
 	if (!new_dec)
 		return false;
 
@@ -676,6 +782,7 @@ static bool swap_video_decoder_locked(chiaki_obs_source_t *ctx)
 	ChiakiFfmpegDecoder *old_dec = ctx->video_decoder;
 	AVFrame *old_sw = ctx->sw_frame;
 	ctx->video_decoder = new_dec;
+	ctx->active_codec = (ChiakiCodec)codec;
 	ctx->sw_frame = NULL;
 	ctx->waiting_for_idr = true;
 	ctx->idr_skip_count = 0;
@@ -688,78 +795,101 @@ static bool swap_video_decoder_locked(chiaki_obs_source_t *ctx)
 	if (old_sw)
 		av_frame_free(&old_sw);
 
-	if (ctx->session_initialized) {
+	chiaki_mutex_lock(&ctx->session_ctrl_mutex);
+	if (ctx->session_stop_callable) {
 		chiaki_session_request_idr(&ctx->session);
 		blog(LOG_INFO, "[chiaki-obs] Switched video decoder live without disconnecting.");
 	}
+	chiaki_mutex_unlock(&ctx->session_ctrl_mutex);
 	return true;
 }
 
-static bool start_stream_locked(chiaki_obs_source_t *ctx)
+static bool worker_should_abort(chiaki_obs_source_t *ctx)
 {
-	stop_stream_locked(ctx);
+	chiaki_mutex_lock(&ctx->state_mutex);
+	bool abort = ctx->destroying_source || ctx->stop_requested || ctx->restart_requested ||
+		     !atomic_load(&ctx->want_connected);
+	chiaki_mutex_unlock(&ctx->state_mutex);
+	return abort;
+}
 
-	if (!ctx->host || !ctx->host[0]) {
+static bool start_stream_cfg(chiaki_obs_source_t *ctx, const chiaki_connect_cfg_t *cfg)
+{
+	stop_stream_worker(ctx);
+
+	if (!cfg->host || !cfg->host[0]) {
 		blog(LOG_WARNING, "[chiaki-obs] Host IP is empty, cannot connect.");
 		return false;
 	}
 
 	ChiakiConnectInfo info;
 	memset(&info, 0, sizeof(info));
-	info.ps5 = ctx->is_ps5;
-	info.host = ctx->host;
-	info.enable_dualsense = ctx->enable_dualsense;
+	info.ps5 = cfg->is_ps5;
+	info.host = cfg->host;
+	info.enable_dualsense = cfg->enable_dualsense;
 	info.enable_idr_on_fec_failure = true;
-	info.video_profile_auto_downgrade = !ctx->disable_res_downgrade;
-	info.packet_loss_max = compute_packet_loss_max(ctx);
-	info.low_latency_audio = atomic_load(&ctx->low_latency_audio);
+	info.video_profile_auto_downgrade = !cfg->disable_res_downgrade;
+	info.packet_loss_max =
+		compute_packet_loss_max_vals(cfg->disable_bitrate_downgrade,
+					     cfg->packet_loss_max_pct);
+	info.low_latency_audio = cfg->low_latency_audio;
 
-	if (!decode_key_field(ctx->regist_key_str, (uint8_t *)info.regist_key,
+	if (!decode_key_field(cfg->regist_key_str, (uint8_t *)info.regist_key,
 			      sizeof(info.regist_key))) {
 		blog(LOG_WARNING,
 		     "[chiaki-obs] Registration key missing or invalid (expected 16-byte ASCII or Base64).");
 		return false;
 	}
 
-	if (ctx->morning_key_str && ctx->morning_key_str[0]) {
-		decode_key_field(ctx->morning_key_str, info.morning, sizeof(info.morning));
+	if (cfg->morning_key_str && cfg->morning_key_str[0]) {
+		decode_key_field(cfg->morning_key_str, info.morning, sizeof(info.morning));
 	}
 
-	if (ctx->psn_account_id_str && ctx->psn_account_id_str[0]) {
+	if (cfg->psn_account_id_str && cfg->psn_account_id_str[0]) {
 		size_t sz = sizeof(info.psn_account_id);
-		chiaki_base64_decode(ctx->psn_account_id_str, strlen(ctx->psn_account_id_str),
+		chiaki_base64_decode(cfg->psn_account_id_str, strlen(cfg->psn_account_id_str),
 				     info.psn_account_id, &sz);
 	}
 
 	chiaki_connect_video_profile_preset(
-		&info.video_profile, (ChiakiVideoResolutionPreset)ctx->resolution_preset,
-		(ChiakiVideoFPSPreset)ctx->fps_preset);
-	info.video_profile.codec = (ChiakiCodec)ctx->codec;
-	if (ctx->bitrate_kbps > 0)
-		info.video_profile.bitrate = (unsigned int)ctx->bitrate_kbps;
+		&info.video_profile, (ChiakiVideoResolutionPreset)cfg->resolution_preset,
+		(ChiakiVideoFPSPreset)cfg->fps_preset);
+	info.video_profile.codec = (ChiakiCodec)cfg->codec;
+	if (cfg->bitrate_kbps > 0)
+		info.video_profile.bitrate = (unsigned int)cfg->bitrate_kbps;
 
-	if (ctx->wake_on_connect) {
+	if (cfg->wake_on_connect) {
 		char wake_key[sizeof(info.regist_key) + 1];
 		memcpy(wake_key, info.regist_key, sizeof(info.regist_key));
 		wake_key[sizeof(info.regist_key)] = '\0';
 		uint64_t cred = (uint64_t)strtoull(wake_key, NULL, 16);
-		chiaki_discovery_wakeup(&ctx->log, NULL, ctx->host, cred, ctx->is_ps5);
+		chiaki_discovery_wakeup(&ctx->log, NULL, cfg->host, cred, cfg->is_ps5);
 	}
 
-	if (!init_video_decoder_locked(ctx))
+	if (worker_should_abort(ctx))
 		return false;
+
+	if (!init_video_decoder_cfg(ctx, cfg))
+		return false;
+
+	if (worker_should_abort(ctx)) {
+		stop_stream_worker(ctx);
+		return false;
+	}
 
 	chiaki_opus_decoder_init(&ctx->opus_decoder, &ctx->log);
 	chiaki_opus_decoder_set_cb(&ctx->opus_decoder, on_audio_settings, on_audio_frame, ctx);
 	ctx->opus_decoder_initialized = true;
 
-	open_dump_file_locked(ctx, false);
+	open_dump_file_cfg(ctx, false, cfg->dump_raw, cfg->dump_raw_path);
 
+	chiaki_mutex_lock(&ctx->session_ctrl_mutex);
 	ChiakiErrorCode err = chiaki_session_init(&ctx->session, &info, &ctx->log);
 	if (err != CHIAKI_ERR_SUCCESS) {
+		chiaki_mutex_unlock(&ctx->session_ctrl_mutex);
 		blog(LOG_ERROR, "[chiaki-obs] Failed to init Chiaki session: %s",
 		     chiaki_error_string(err));
-		stop_stream_locked(ctx);
+		stop_stream_worker(ctx);
 		return false;
 	}
 	ctx->session_initialized = true;
@@ -773,17 +903,25 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 
 	err = chiaki_session_start(&ctx->session);
 	if (err != CHIAKI_ERR_SUCCESS) {
+		chiaki_mutex_unlock(&ctx->session_ctrl_mutex);
 		blog(LOG_ERROR, "[chiaki-obs] Failed to start Chiaki session: %s",
 		     chiaki_error_string(err));
-		stop_stream_locked(ctx);
+		stop_stream_worker(ctx);
 		return false;
 	}
 
+	ctx->session_stop_callable = true;
+	atomic_store(&ctx->last_rx_ns, (unsigned long long)os_gettime_ns());
 	atomic_store(&ctx->running, true);
+	chiaki_mutex_unlock(&ctx->session_ctrl_mutex);
+
+	if (worker_should_abort(ctx))
+		request_active_session_stop(ctx);
+
 	return true;
 }
 
-static void read_settings(chiaki_obs_source_t *ctx, obs_data_t *settings)
+static void read_settings_locked(chiaki_obs_source_t *ctx, obs_data_t *settings)
 {
 	bfree(ctx->host);
 	bfree(ctx->regist_key_str);
@@ -823,21 +961,77 @@ static void *reconnect_thread_func(void *data)
 	chiaki_mutex_lock(&ctx->state_mutex);
 
 	while (!ctx->destroying_source) {
-		if (!atomic_load(&ctx->want_connected) || !ctx->auto_reconnect ||
-		    !ctx->host || !ctx->host[0] || !ctx->regist_key_str ||
-		    !ctx->regist_key_str[0]) {
-			chiaki_cond_wait(&ctx->reconnect_cond, &ctx->state_mutex);
+		if (ctx->stop_requested) {
+			ctx->stop_requested = false;
+			ctx->restart_requested = false;
+			chiaki_mutex_unlock(&ctx->state_mutex);
+			stop_stream_worker(ctx);
+			chiaki_mutex_lock(&ctx->state_mutex);
 			continue;
 		}
 
-		if (atomic_load(&ctx->running)) {
+		bool has_cfg = is_cfg_connectable_locked(ctx);
+		bool running = atomic_load(&ctx->running);
+		bool connected = atomic_load(&ctx->connected);
+		uint64_t now_ns = os_gettime_ns();
+
+		/* Watchdog: recover automatically if peer goes completely silent while streaming */
+		if (running && connected && ctx->auto_reconnect &&
+		    atomic_load(&ctx->want_connected)) {
+			uint64_t last_rx = (uint64_t)atomic_load(&ctx->last_rx_ns);
+			if (last_rx != 0 && now_ns > last_rx &&
+			    (now_ns - last_rx) >= 12000000000ULL) {
+				chiaki_mutex_unlock(&ctx->state_mutex);
+				blog(LOG_WARNING,
+				     "[chiaki-obs] Stream silent for 12s (connection stalled); triggering auto-reconnect...");
+				stop_stream_worker(ctx);
+				atomic_store(&ctx->last_disconnect_ns,
+					     (unsigned long long)os_gettime_ns());
+				chiaki_mutex_lock(&ctx->state_mutex);
+				ctx->restart_requested = true;
+				ctx->restart_due_ns = 0;
+				continue;
+			}
+		}
+
+		if (ctx->restart_requested && has_cfg && atomic_load(&ctx->want_connected)) {
+			if (ctx->restart_due_ns != 0 && now_ns < ctx->restart_due_ns) {
+				uint64_t rem_ms = (ctx->restart_due_ns - now_ns) / 1000000ULL;
+				if (rem_ms > 500)
+					rem_ms = 500;
+				if (rem_ms < 25)
+					rem_ms = 25;
+				chiaki_cond_timedwait(&ctx->reconnect_cond, &ctx->state_mutex,
+						      rem_ms);
+				continue;
+			}
+			ctx->restart_requested = false;
+			ctx->restart_due_ns = 0;
+			ctx->worker_starting = true;
+			chiaki_connect_cfg_t cfg = snapshot_cfg_locked(ctx);
+			chiaki_mutex_unlock(&ctx->state_mutex);
+			if (!start_stream_cfg(ctx, &cfg)) {
+				atomic_store(&ctx->last_disconnect_ns,
+					     (unsigned long long)os_gettime_ns());
+			}
+			free_connect_cfg(&cfg);
+			chiaki_mutex_lock(&ctx->state_mutex);
+			ctx->worker_starting = false;
+			continue;
+		}
+
+		if (running) {
 			chiaki_cond_timedwait(&ctx->reconnect_cond, &ctx->state_mutex, 500);
+			continue;
+		}
+
+		if (!atomic_load(&ctx->want_connected) || !ctx->auto_reconnect || !has_cfg) {
+			chiaki_cond_wait(&ctx->reconnect_cond, &ctx->state_mutex);
 			continue;
 		}
 
 		uint64_t delay_ns = (uint64_t)ctx->reconnect_delay_sec * 1000000000ULL;
 		uint64_t last_ns = (uint64_t)atomic_load(&ctx->last_disconnect_ns);
-		uint64_t now_ns = os_gettime_ns();
 		if (last_ns != 0 && now_ns >= last_ns && (now_ns - last_ns) < delay_ns) {
 			uint64_t rem_ms = (delay_ns - (now_ns - last_ns)) / 1000000ULL;
 			if (rem_ms > 500)
@@ -848,11 +1042,17 @@ static void *reconnect_thread_func(void *data)
 			continue;
 		}
 
-		blog(LOG_INFO, "[chiaki-obs] Auto-reconnecting to console %s...", ctx->host);
-		if (!start_stream_locked(ctx)) {
+		ctx->worker_starting = true;
+		chiaki_connect_cfg_t cfg = snapshot_cfg_locked(ctx);
+		chiaki_mutex_unlock(&ctx->state_mutex);
+		blog(LOG_INFO, "[chiaki-obs] Auto-reconnecting to console %s...", cfg.host);
+		if (!start_stream_cfg(ctx, &cfg)) {
 			atomic_store(&ctx->last_disconnect_ns,
 				     (unsigned long long)os_gettime_ns());
 		}
+		free_connect_cfg(&cfg);
+		chiaki_mutex_lock(&ctx->state_mutex);
+		ctx->worker_starting = false;
 	}
 
 	chiaki_mutex_unlock(&ctx->state_mutex);
@@ -870,24 +1070,23 @@ static void *chiaki_obs_create(obs_data_t *settings, obs_source_t *source)
 	chiaki_obs_source_t *ctx = bzalloc(sizeof(chiaki_obs_source_t));
 	ctx->source = source;
 	chiaki_mutex_init(&ctx->state_mutex, false);
+	chiaki_mutex_init(&ctx->session_ctrl_mutex, false);
 	chiaki_mutex_init(&ctx->decoder_mutex, false);
 	chiaki_mutex_init(&ctx->dump_mutex, false);
 	chiaki_cond_init(&ctx->reconnect_cond);
 	chiaki_log_init(&ctx->log, CHIAKI_LOG_ALL, chiaki_obs_log_cb, ctx);
 
-	read_settings(ctx, settings);
-	apply_low_latency_audio(ctx, obs_data_get_bool(settings, S_LOW_LATENCY_AUDIO));
-
-	if (ctx->auto_connect && ctx->host && ctx->host[0] && ctx->regist_key_str &&
-	    ctx->regist_key_str[0]) {
+	chiaki_mutex_lock(&ctx->state_mutex);
+	read_settings_locked(ctx, settings);
+	bool low_lat = obs_data_get_bool(settings, S_LOW_LATENCY_AUDIO);
+	if (ctx->auto_connect && is_cfg_connectable_locked(ctx)) {
 		atomic_store(&ctx->want_connected, true);
-		chiaki_mutex_lock(&ctx->state_mutex);
-		if (!start_stream_locked(ctx)) {
-			atomic_store(&ctx->last_disconnect_ns,
-				     (unsigned long long)os_gettime_ns());
-		}
-		chiaki_mutex_unlock(&ctx->state_mutex);
+		ctx->restart_requested = true;
+		ctx->restart_due_ns = 0;
 	}
+	chiaki_mutex_unlock(&ctx->state_mutex);
+
+	apply_low_latency_audio(ctx, low_lat);
 
 	if (chiaki_thread_create(&ctx->reconnect_thread, reconnect_thread_func, ctx) ==
 	    CHIAKI_ERR_SUCCESS) {
@@ -901,18 +1100,23 @@ static void chiaki_obs_destroy(void *data)
 {
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
 
+	atomic_store(&ctx->destroying, true);
 	chiaki_mutex_lock(&ctx->state_mutex);
 	ctx->destroying_source = true;
+	ctx->stop_requested = true;
+	ctx->restart_requested = false;
 	atomic_store(&ctx->want_connected, false);
 	chiaki_cond_signal(&ctx->reconnect_cond);
 	chiaki_mutex_unlock(&ctx->state_mutex);
+
+	request_active_session_stop(ctx);
 
 	if (ctx->reconnect_thread_started) {
 		chiaki_thread_join(&ctx->reconnect_thread, NULL);
 		ctx->reconnect_thread_started = false;
 	}
 
-	stop_stream(ctx);
+	stop_stream_worker(ctx);
 
 	bfree(ctx->host);
 	bfree(ctx->regist_key_str);
@@ -922,6 +1126,7 @@ static void chiaki_obs_destroy(void *data)
 	bfree(ctx->dump_raw_path);
 
 	chiaki_cond_fini(&ctx->reconnect_cond);
+	chiaki_mutex_fini(&ctx->session_ctrl_mutex);
 	chiaki_mutex_fini(&ctx->state_mutex);
 	chiaki_mutex_fini(&ctx->decoder_mutex);
 	chiaki_mutex_fini(&ctx->dump_mutex);
@@ -934,6 +1139,10 @@ static void chiaki_obs_update(void *data, obs_data_t *settings)
 	chiaki_mutex_lock(&ctx->state_mutex);
 
 	bool was_running = atomic_load(&ctx->running);
+	bool was_active = was_running || ctx->worker_starting ||
+			  (atomic_load(&ctx->want_connected) &&
+			   (ctx->restart_requested || ctx->auto_reconnect));
+
 	const char *new_host = obs_data_get_string(settings, S_HOST);
 	bool new_is_ps5 = obs_data_get_bool(settings, S_IS_PS5);
 	const char *new_regist_key = obs_data_get_string(settings, S_REGIST_KEY);
@@ -975,40 +1184,71 @@ static void chiaki_obs_update(void *data, obs_data_t *settings)
 	bool dump_changed = (ctx->dump_raw != new_dump_raw) ||
 			    (new_dump_raw && !str_eq(ctx->dump_raw_path, new_dump_path));
 
-	read_settings(ctx, settings);
+	read_settings_locked(ctx, settings);
 
-	if (low_latency_changed)
-		apply_low_latency_audio(ctx, new_low_latency_audio);
+	double new_loss_max = compute_packet_loss_max_vals(ctx->disable_bitrate_downgrade,
+							   ctx->packet_loss_max_pct);
+	bool connectable = is_cfg_connectable_locked(ctx);
+	int dec_codec = ctx->codec;
+	int dec_fps = ctx->fps_preset;
+	int dec_threads = ctx->cpu_threads;
+	char *dec_hw_copy = (was_running && !needs_session_restart && needs_decoder_restart)
+				    ? bstrdup(ctx->hw_decoder ? ctx->hw_decoder : "none")
+				    : NULL;
+	bool cfg_dump_raw = ctx->dump_raw;
+	char *cfg_dump_path = (was_running && !needs_session_restart && dump_changed)
+				      ? bstrdup(ctx->dump_raw_path ? ctx->dump_raw_path : "")
+				      : NULL;
 
-	if (was_running) {
-		if (needs_session_restart) {
-			if (!start_stream_locked(ctx)) {
-				atomic_store(&ctx->last_disconnect_ns,
-					     (unsigned long long)os_gettime_ns());
-			}
+	if (was_active && needs_session_restart) {
+		if (connectable) {
+			/* Coalesce rapid UI keystrokes/edits onto the background worker */
+			ctx->restart_requested = true;
+			ctx->restart_due_ns = os_gettime_ns() + 350000000ULL;
 		} else {
-			if (needs_decoder_restart)
-				swap_video_decoder_locked(ctx);
-
-			if (loss_changed && ctx->session_initialized) {
-				chiaki_session_set_packet_loss_max(&ctx->session,
-								   compute_packet_loss_max(ctx));
-				blog(LOG_INFO,
-				     "[chiaki-obs] Updated quality-lock packet loss max to %.0f%% live without disconnecting.",
-				     compute_packet_loss_max(ctx) * 100.0);
-			}
-
-			if (dump_changed) {
-				if (open_dump_file_locked(ctx, true) && ctx->session_initialized)
-					chiaki_session_request_idr(&ctx->session);
-				blog(LOG_INFO,
-				     "[chiaki-obs] Updated raw bitstream dump live without disconnecting.");
-			}
+			ctx->stop_requested = true;
+			ctx->restart_requested = false;
 		}
 	}
 
 	chiaki_cond_signal(&ctx->reconnect_cond);
 	chiaki_mutex_unlock(&ctx->state_mutex);
+
+	if (low_latency_changed)
+		apply_low_latency_audio(ctx, new_low_latency_audio);
+
+	if (was_active && needs_session_restart && !connectable)
+		request_active_session_stop(ctx);
+
+	if (was_running && !needs_session_restart) {
+		if (dec_hw_copy) {
+			swap_video_decoder_live(ctx, dec_codec, dec_fps, dec_hw_copy, dec_threads);
+		}
+		if (loss_changed) {
+			chiaki_mutex_lock(&ctx->session_ctrl_mutex);
+			if (ctx->session_stop_callable) {
+				chiaki_session_set_packet_loss_max(&ctx->session, new_loss_max);
+				blog(LOG_INFO,
+				     "[chiaki-obs] Updated quality-lock packet loss max to %.0f%% live without disconnecting.",
+				     new_loss_max * 100.0);
+			}
+			chiaki_mutex_unlock(&ctx->session_ctrl_mutex);
+		}
+		if (dump_changed) {
+			bool opened = open_dump_file_cfg(ctx, true, cfg_dump_raw, cfg_dump_path);
+			chiaki_mutex_lock(&ctx->session_ctrl_mutex);
+			if (ctx->session_stop_callable) {
+				if (opened)
+					chiaki_session_request_idr(&ctx->session);
+				blog(LOG_INFO,
+				     "[chiaki-obs] Updated raw bitstream dump live without disconnecting.");
+			}
+			chiaki_mutex_unlock(&ctx->session_ctrl_mutex);
+		}
+	}
+
+	bfree(dec_hw_copy);
+	bfree(cfg_dump_path);
 }
 
 static void chiaki_obs_get_defaults(obs_data_t *defaults)
@@ -1198,8 +1438,10 @@ static bool btn_register_cb(obs_properties_t *props, obs_property_t *property, v
 	return updated;
 }
 
-#ifdef _WIN32
+static bool is_hw_decoder_compatible(const char *hw_decoder_str, ChiakiCodec chiaki_codec);
 static void populate_compatible_hw_decoders(obs_property_t *hw_prop, ChiakiCodec chiaki_codec);
+
+#ifdef _WIN32
 
 static bool read_reg_qbytearray(HKEY hKey, const wchar_t *name, uint8_t *out, size_t expected_len)
 {
@@ -1351,11 +1593,17 @@ static bool btn_import_chiaki_cb(obs_properties_t *props, obs_property_t *proper
 		RegCloseKey(hSettingsKey);
 	}
 
+	ChiakiCodec imported_codec = (ChiakiCodec)obs_data_get_int(settings, S_CODEC);
+	const char *cur_hw = obs_data_get_string(settings, S_HW_DECODER);
+	if (cur_hw && cur_hw[0] && !is_hw_decoder_compatible(cur_hw, imported_codec)) {
+		obs_data_set_string(settings, S_HW_DECODER, "none");
+		updated = true;
+	}
+
 	if (props) {
 		obs_property_t *hw = obs_properties_get(props, S_HW_DECODER);
 		if (hw)
-			populate_compatible_hw_decoders(hw,
-							(ChiakiCodec)obs_data_get_int(settings, S_CODEC));
+			populate_compatible_hw_decoders(hw, imported_codec);
 		obs_property_t *ct = obs_properties_get(props, S_CPU_THREADS);
 		if (ct)
 			obs_property_set_enabled(
@@ -1374,8 +1622,19 @@ static bool btn_import_chiaki_cb(obs_properties_t *props, obs_property_t *proper
 			updated = true;
 	}
 
-	if (updated)
-		blog(LOG_INFO, "[chiaki-obs] Imported settings from chiaki-ng registry!");
+	settings = obs_source_get_settings(ctx->source);
+	const char *final_host = obs_data_get_string(settings, S_HOST);
+	bool host_still_empty = (!final_host || !final_host[0]);
+	obs_data_release(settings);
+
+	if (updated) {
+		if (host_still_empty) {
+			blog(LOG_WARNING,
+			     "[chiaki-obs] Imported registration/settings from chiaki-ng registry, but Host IP is still empty (LAN discovery found no console — enter Host IP manually).");
+		} else {
+			blog(LOG_INFO, "[chiaki-obs] Imported settings from chiaki-ng registry!");
+		}
+	}
 	return updated;
 }
 #endif
@@ -1385,15 +1644,38 @@ static bool btn_connect_cb(obs_properties_t *props, obs_property_t *property, vo
 	UNUSED_PARAMETER(props);
 	UNUSED_PARAMETER(property);
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+
 	chiaki_mutex_lock(&ctx->state_mutex);
 	obs_data_t *settings = obs_source_get_settings(ctx->source);
-	read_settings(ctx, settings);
+	read_settings_locked(ctx, settings);
 	obs_data_release(settings);
+
+	if (!ctx->host || !ctx->host[0]) {
+		atomic_store(&ctx->want_connected, false);
+		ctx->restart_requested = false;
+		chiaki_mutex_unlock(&ctx->state_mutex);
+		blog(LOG_WARNING, "[chiaki-obs] Host IP is empty, cannot connect.");
+		return false;
+	}
+
+	uint8_t dummy_key[CHIAKI_SESSION_AUTH_SIZE];
+	if (!decode_key_field(ctx->regist_key_str, dummy_key, sizeof(dummy_key))) {
+		atomic_store(&ctx->want_connected, false);
+		ctx->restart_requested = false;
+		chiaki_mutex_unlock(&ctx->state_mutex);
+		blog(LOG_WARNING,
+		     "[chiaki-obs] Registration key missing or invalid (expected 16-byte ASCII or Base64).");
+		return false;
+	}
+
 	atomic_store(&ctx->want_connected, true);
-	if (!start_stream_locked(ctx))
-		atomic_store(&ctx->last_disconnect_ns, (unsigned long long)os_gettime_ns());
+	ctx->stop_requested = false;
+	ctx->restart_requested = true;
+	ctx->restart_due_ns = 0;
 	chiaki_cond_signal(&ctx->reconnect_cond);
 	chiaki_mutex_unlock(&ctx->state_mutex);
+
+	request_active_session_stop(ctx);
 	return false;
 }
 
@@ -1404,9 +1686,12 @@ static bool btn_disconnect_cb(obs_properties_t *props, obs_property_t *property,
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
 	chiaki_mutex_lock(&ctx->state_mutex);
 	atomic_store(&ctx->want_connected, false);
-	stop_stream_locked(ctx);
+	ctx->stop_requested = true;
+	ctx->restart_requested = false;
 	chiaki_cond_signal(&ctx->reconnect_cond);
 	chiaki_mutex_unlock(&ctx->state_mutex);
+
+	request_active_session_stop(ctx);
 	return false;
 }
 
@@ -1437,6 +1722,56 @@ static const char *hw_device_display_name(enum AVHWDeviceType type)
 	return n;
 }
 
+static bool test_hw_decoder_device(const AVCodec *codec, enum AVHWDeviceType type)
+{
+	bool has_cfg = false;
+	for (int i = 0;; i++) {
+		const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
+		if (!cfg)
+			break;
+		if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+		    cfg->device_type == type) {
+			has_cfg = true;
+			break;
+		}
+	}
+	if (!has_cfg)
+		return false;
+
+	AVBufferRef *dev_ctx = NULL;
+	if (av_hwdevice_ctx_create(&dev_ctx, type, NULL, NULL, 0) < 0)
+		return false;
+
+	AVCodecContext *av_ctx = avcodec_alloc_context3(codec);
+	bool ok = false;
+	if (av_ctx) {
+		av_ctx->hw_device_ctx = av_buffer_ref(dev_ctx);
+		if (avcodec_open2(av_ctx, codec, NULL) >= 0)
+			ok = true;
+		avcodec_free_context(&av_ctx);
+	}
+	av_buffer_unref(&dev_ctx);
+	return ok;
+}
+
+static bool is_hw_decoder_compatible(const char *hw_decoder_str, ChiakiCodec chiaki_codec)
+{
+	const char *hw_name = normalize_hw_decoder(hw_decoder_str);
+	if (!hw_name)
+		return true;
+
+	enum AVCodecID cid =
+		(chiaki_codec == CHIAKI_CODEC_H264) ? AV_CODEC_ID_H264 : AV_CODEC_ID_H265;
+	const AVCodec *codec = avcodec_find_decoder(cid);
+	if (!codec)
+		return false;
+
+	enum AVHWDeviceType type = av_hwdevice_find_type_by_name(hw_name);
+	if (type == AV_HWDEVICE_TYPE_NONE)
+		return false;
+	return test_hw_decoder_device(codec, type);
+}
+
 static void populate_compatible_hw_decoders(obs_property_t *hw_prop, ChiakiCodec chiaki_codec)
 {
 	obs_property_list_clear(hw_prop);
@@ -1453,36 +1788,7 @@ static void populate_compatible_hw_decoders(obs_property_t *hw_prop, ChiakiCodec
 		const char *type_name = av_hwdevice_get_type_name(type);
 		if (!type_name)
 			continue;
-
-		bool has_cfg = false;
-		for (int i = 0;; i++) {
-			const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
-			if (!cfg)
-				break;
-			if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
-			    cfg->device_type == type) {
-				has_cfg = true;
-				break;
-			}
-		}
-		if (!has_cfg)
-			continue;
-
-		AVBufferRef *dev_ctx = NULL;
-		if (av_hwdevice_ctx_create(&dev_ctx, type, NULL, NULL, 0) < 0)
-			continue;
-
-		AVCodecContext *av_ctx = avcodec_alloc_context3(codec);
-		bool ok = false;
-		if (av_ctx) {
-			av_ctx->hw_device_ctx = av_buffer_ref(dev_ctx);
-			if (avcodec_open2(av_ctx, codec, NULL) >= 0)
-				ok = true;
-			avcodec_free_context(&av_ctx);
-		}
-		av_buffer_unref(&dev_ctx);
-
-		if (ok) {
+		if (test_hw_decoder_device(codec, type)) {
 			obs_property_list_add_string(hw_prop, hw_device_display_name(type),
 						     type_name);
 		}
