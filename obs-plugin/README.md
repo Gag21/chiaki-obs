@@ -29,7 +29,7 @@ cmake -B build -G Ninja \
   -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF \
   -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF \
   -DCHIAKI_ENABLE_OBS_PLUGIN=ON \
-  -DCHIAKI_USE_SYSTEM_CURL=ON
+  -DCHIAKI_USE_SYSTEM_CURL=OFF
 
 cmake --build build --target obs-chiaki-ng
 cmake --install build --prefix ~/.config/obs-studio/plugins/obs-chiaki-ng

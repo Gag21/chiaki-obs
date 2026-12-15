@@ -23,6 +23,7 @@
 #include <windows.h>
 #endif
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,8 +57,8 @@ typedef struct chiaki_obs_source {
 	ChiakiLog log;
 
 	ChiakiMutex state_mutex;
-	bool running;
-	bool connected;
+	atomic_bool running;
+	atomic_bool connected;
 
 	ChiakiSession session;
 	bool session_initialized;
@@ -302,14 +303,15 @@ static void on_session_event(ChiakiEvent *event, void *user)
 	switch (event->type) {
 	case CHIAKI_EVENT_CONNECTED:
 		blog(LOG_INFO, "[obs-chiaki-ng] Connected to console!");
-		ctx->connected = true;
+		atomic_store(&ctx->connected, true);
 		break;
 	case CHIAKI_EVENT_QUIT:
 		blog(LOG_INFO, "[obs-chiaki-ng] Session quit: %s (%s)",
 		     chiaki_quit_reason_string(event->quit.reason),
 		     event->quit.reason_str ? event->quit.reason_str : "");
-		ctx->connected = false;
-		ctx->running = false;
+		atomic_store(&ctx->connected, false);
+		atomic_store(&ctx->running, false);
+		obs_source_output_video(ctx->source, NULL);
 		break;
 	case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
 		blog(LOG_WARNING, "[obs-chiaki-ng] Console requested login PIN");
@@ -324,13 +326,14 @@ static bool decode_key_field(const char *str, uint8_t *out, size_t out_len)
 	if (!str || !str[0])
 		return false;
 	size_t len = strlen(str);
-	if (len == out_len) {
-		memcpy(out, str, out_len);
-		return true;
-	}
 	size_t decoded_sz = out_len;
 	if (chiaki_base64_decode(str, len, out, &decoded_sz) == CHIAKI_ERR_SUCCESS &&
 	    decoded_sz == out_len) {
+		return true;
+	}
+	if (len <= out_len) {
+		memset(out, 0, out_len);
+		memcpy(out, str, len);
 		return true;
 	}
 	return false;
@@ -367,12 +370,13 @@ static void stop_stream_locked(chiaki_obs_source_t *ctx)
 	}
 	chiaki_mutex_unlock(&ctx->dump_mutex);
 
-	ctx->running = false;
-	ctx->connected = false;
+	atomic_store(&ctx->running, false);
+	atomic_store(&ctx->connected, false);
 	ctx->video_start_ns = 0;
 	ctx->last_video_ts_ns = 0;
 	ctx->audio_start_ns = 0;
 	ctx->audio_samples_total = 0;
+	obs_source_output_video(ctx->source, NULL);
 }
 
 static void stop_stream(chiaki_obs_source_t *ctx)
@@ -453,7 +457,10 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 		info.video_profile.bitrate = (unsigned int)ctx->bitrate_kbps;
 
 	if (ctx->wake_on_connect) {
-		uint64_t cred = strtoull(info.regist_key, NULL, 16);
+		char wake_key[sizeof(info.regist_key) + 1];
+		memcpy(wake_key, info.regist_key, sizeof(info.regist_key));
+		wake_key[sizeof(info.regist_key)] = '\0';
+		uint64_t cred = (uint64_t)strtoull(wake_key, NULL, 16);
 		chiaki_discovery_wakeup(&ctx->log, NULL, ctx->host, cred, ctx->is_ps5);
 	}
 
@@ -485,7 +492,7 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 
 	if (ctx->dump_raw && ctx->dump_raw_path && ctx->dump_raw_path[0]) {
 		chiaki_mutex_lock(&ctx->dump_mutex);
-		ctx->dump_file = fopen(ctx->dump_raw_path, "wb");
+		ctx->dump_file = os_fopen(ctx->dump_raw_path, "wb");
 		if (!ctx->dump_file)
 			blog(LOG_WARNING, "[obs-chiaki-ng] Failed to open raw bitstream path: %s",
 			     ctx->dump_raw_path);
@@ -519,7 +526,7 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 		return false;
 	}
 
-	ctx->running = true;
+	atomic_store(&ctx->running, true);
 	return true;
 }
 
@@ -604,7 +611,7 @@ static void chiaki_obs_update(void *data, obs_data_t *settings)
 {
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
 	chiaki_mutex_lock(&ctx->state_mutex);
-	bool was_running = ctx->running;
+	bool was_running = atomic_load(&ctx->running);
 	read_settings(ctx, settings);
 	if (was_running)
 		start_stream_locked(ctx);
@@ -796,6 +803,8 @@ static bool btn_register_cb(obs_properties_t *props, obs_property_t *property, v
 }
 
 #ifdef _WIN32
+static void populate_compatible_hw_decoders(obs_property_t *hw_prop, ChiakiCodec chiaki_codec);
+
 static bool read_reg_qbytearray(HKEY hKey, const wchar_t *name, uint8_t *out, size_t expected_len)
 {
 	BYTE buf[512];
@@ -833,11 +842,23 @@ static bool btn_import_chiaki_cb(obs_properties_t *props, obs_property_t *proper
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
 	obs_data_t *settings = obs_source_get_settings(ctx->source);
 	bool updated = false;
+	bool imported_is_ps5 = true;
 
+	HKEY hHostsRoot = NULL;
 	HKEY hHostKey = NULL;
 	if (RegOpenKeyExW(HKEY_CURRENT_USER,
-			  L"Software\\Chiaki\\Chiaki\\registered_hosts\\1", 0,
-			  KEY_READ, &hHostKey) == ERROR_SUCCESS) {
+			  L"Software\\Chiaki\\Chiaki\\registered_hosts", 0, KEY_READ,
+			  &hHostsRoot) == ERROR_SUCCESS) {
+		wchar_t subname[64] = {0};
+		DWORD sublen = sizeof(subname) / sizeof(subname[0]);
+		if (RegEnumKeyExW(hHostsRoot, 0, subname, &sublen, NULL, NULL, NULL, NULL) ==
+		    ERROR_SUCCESS) {
+			RegOpenKeyExW(hHostsRoot, subname, 0, KEY_READ, &hHostKey);
+		}
+		RegCloseKey(hHostsRoot);
+	}
+
+	if (hHostKey) {
 		uint8_t regist_key[CHIAKI_SESSION_AUTH_SIZE] = {0};
 		if (read_reg_qbytearray(hHostKey, L"rp_regist_key", regist_key,
 					sizeof(regist_key))) {
@@ -859,12 +880,13 @@ static bool btn_import_chiaki_cb(obs_properties_t *props, obs_property_t *proper
 		DWORD sz = sizeof(target);
 		if (RegQueryValueExW(hHostKey, L"target", NULL, NULL, (LPBYTE)&target, &sz) ==
 		    ERROR_SUCCESS) {
-			obs_data_set_bool(settings, S_IS_PS5, target >= CHIAKI_TARGET_PS5_UNKNOWN);
+			imported_is_ps5 = (target >= CHIAKI_TARGET_PS5_UNKNOWN);
+			obs_data_set_bool(settings, S_IS_PS5, imported_is_ps5);
 		}
 		RegCloseKey(hHostKey);
 	} else {
 		blog(LOG_WARNING,
-		     "[obs-chiaki-ng] No registered_hosts\\1 found in HKCU\\Software\\Chiaki\\Chiaki");
+		     "[obs-chiaki-ng] No registered_hosts found in HKCU\\Software\\Chiaki\\Chiaki");
 	}
 
 	HKEY hSettingsKey = NULL;
@@ -878,37 +900,45 @@ static bool btn_import_chiaki_cb(obs_properties_t *props, obs_property_t *proper
 			obs_data_set_string(settings, S_PSN_ACCOUNT_ID, buf);
 		}
 
-		memset(buf, 0, sizeof(buf));
-		sz = sizeof(buf) - 1;
-		if (RegQueryValueExA(hSettingsKey, "codec_local_ps5", NULL, NULL, (LPBYTE)buf,
-				     &sz) == ERROR_SUCCESS) {
-			if (strcmp(buf, "h265_hdr") == 0)
-				obs_data_set_int(settings, S_CODEC, CHIAKI_CODEC_H265_HDR);
-			else if (strcmp(buf, "h265") == 0)
-				obs_data_set_int(settings, S_CODEC, CHIAKI_CODEC_H265);
-			else if (strcmp(buf, "h264") == 0)
-				obs_data_set_int(settings, S_CODEC, CHIAKI_CODEC_H264);
+		if (imported_is_ps5) {
+			memset(buf, 0, sizeof(buf));
+			sz = sizeof(buf) - 1;
+			if (RegQueryValueExA(hSettingsKey, "codec_local_ps5", NULL, NULL,
+					     (LPBYTE)buf, &sz) == ERROR_SUCCESS) {
+				if (strcmp(buf, "h265_hdr") == 0)
+					obs_data_set_int(settings, S_CODEC, CHIAKI_CODEC_H265_HDR);
+				else if (strcmp(buf, "h265") == 0)
+					obs_data_set_int(settings, S_CODEC, CHIAKI_CODEC_H265);
+				else if (strcmp(buf, "h264") == 0)
+					obs_data_set_int(settings, S_CODEC, CHIAKI_CODEC_H264);
+			}
+		} else {
+			obs_data_set_int(settings, S_CODEC, CHIAKI_CODEC_H264);
 		}
 
 		DWORD dw = 0;
+		const char *bitrate_key = imported_is_ps5 ? "bitrate_local_ps5" : "bitrate_local_ps4";
 		sz = sizeof(dw);
-		if (RegQueryValueExA(hSettingsKey, "bitrate_local_ps5", NULL, NULL, (LPBYTE)&dw,
-				     &sz) == ERROR_SUCCESS &&
+		if (RegQueryValueExA(hSettingsKey, bitrate_key, NULL, NULL, (LPBYTE)&dw, &sz) ==
+			    ERROR_SUCCESS &&
 		    dw >= 2000) {
 			obs_data_set_int(settings, S_BITRATE, dw);
 		}
 
+		const char *fps_key = imported_is_ps5 ? "fps_local_ps5" : "fps_local_ps4";
 		sz = sizeof(dw);
-		if (RegQueryValueExA(hSettingsKey, "fps_local_ps5", NULL, NULL, (LPBYTE)&dw, &sz) ==
+		if (RegQueryValueExA(hSettingsKey, fps_key, NULL, NULL, (LPBYTE)&dw, &sz) ==
 		    ERROR_SUCCESS) {
 			if (dw == 30 || dw == 60)
 				obs_data_set_int(settings, S_FPS, dw);
 		}
 
+		const char *res_key =
+			imported_is_ps5 ? "resolution_local_ps5" : "resolution_local_ps4";
 		memset(buf, 0, sizeof(buf));
 		sz = sizeof(buf) - 1;
-		if (RegQueryValueExA(hSettingsKey, "resolution_local_ps5", NULL, NULL, (LPBYTE)buf,
-				     &sz) == ERROR_SUCCESS) {
+		if (RegQueryValueExA(hSettingsKey, res_key, NULL, NULL, (LPBYTE)buf, &sz) ==
+		    ERROR_SUCCESS) {
 			if (strcmp(buf, "1080p") == 0)
 				obs_data_set_int(settings, S_RESOLUTION,
 						 CHIAKI_VIDEO_RESOLUTION_PRESET_1080p);
@@ -923,6 +953,18 @@ static bool btn_import_chiaki_cb(obs_properties_t *props, obs_property_t *proper
 						 CHIAKI_VIDEO_RESOLUTION_PRESET_360p);
 		}
 		RegCloseKey(hSettingsKey);
+	}
+
+	if (props) {
+		obs_property_t *hw = obs_properties_get(props, S_HW_DECODER);
+		if (hw)
+			populate_compatible_hw_decoders(hw,
+							(ChiakiCodec)obs_data_get_int(settings, S_CODEC));
+		obs_property_t *ct = obs_properties_get(props, S_CPU_THREADS);
+		if (ct)
+			obs_property_set_enabled(
+				ct, normalize_hw_decoder(obs_data_get_string(settings, S_HW_DECODER)) ==
+					    NULL);
 	}
 
 	obs_data_release(settings);
@@ -1045,6 +1087,9 @@ static void populate_compatible_hw_decoders(obs_property_t *hw_prop, ChiakiCodec
 	}
 }
 
+static bool on_hw_decoder_changed(obs_properties_t *props, obs_property_t *property,
+				  obs_data_t *settings);
+
 static bool on_codec_changed(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
 {
 	UNUSED_PARAMETER(property);
@@ -1053,6 +1098,7 @@ static bool on_codec_changed(obs_properties_t *props, obs_property_t *property, 
 		return false;
 	ChiakiCodec codec = (ChiakiCodec)obs_data_get_int(settings, S_CODEC);
 	populate_compatible_hw_decoders(hw, codec);
+	on_hw_decoder_changed(props, hw, settings);
 	return true;
 }
 

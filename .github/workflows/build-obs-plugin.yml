@@ -3,6 +3,7 @@ name: Build obs-chiaki-ng OBS Plugin
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
 
@@ -34,15 +35,17 @@ jobs:
             -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF \
             -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF \
             -DCHIAKI_ENABLE_OBS_PLUGIN=ON \
-            -DCHIAKI_USE_SYSTEM_CURL=ON
+            -DCHIAKI_USE_SYSTEM_CURL=OFF
 
       - name: Build
         run: cmake --build build --target obs-chiaki-ng
 
       - name: Package
         run: |
-          cmake --install build --prefix dist
-          tar -czf obs-chiaki-ng-linux-x86_64.tar.gz -C dist .
+          mkdir -p pkg/obs-chiaki-ng/bin/64bit pkg/obs-chiaki-ng/data
+          cp build/obs-plugin/obs-chiaki-ng.so pkg/obs-chiaki-ng/bin/64bit/
+          cp -r obs-plugin/data/. pkg/obs-chiaki-ng/data/
+          tar -czf obs-chiaki-ng-linux-x86_64.tar.gz -C pkg .
 
       - uses: actions/upload-artifact@v4
         with:
