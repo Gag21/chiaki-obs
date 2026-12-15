@@ -44,6 +44,9 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-chiaki-ng", "en-US")
 #define S_WAKE_ON_CONNECT "wake_on_connect"
 #define S_AUTO_CONNECT "auto_connect"
 #define S_ENABLE_DUALSENSE "enable_dualsense"
+#define S_DISABLE_BITRATE_DOWNGRADE "disable_bitrate_downgrade"
+#define S_PACKET_LOSS_MAX_PCT "packet_loss_max_pct"
+#define S_DISABLE_RES_DOWNGRADE "disable_res_downgrade"
 #define S_DUMP_RAW "dump_raw_bitstream"
 #define S_DUMP_RAW_PATH "raw_bitstream_path"
 
@@ -89,6 +92,9 @@ typedef struct chiaki_obs_source {
 	bool wake_on_connect;
 	bool auto_connect;
 	bool enable_dualsense;
+	bool disable_bitrate_downgrade;
+	int packet_loss_max_pct;
+	bool disable_res_downgrade;
 	bool dump_raw;
 	char *dump_raw_path;
 } chiaki_obs_source_t;
@@ -402,8 +408,17 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 	info.host = ctx->host;
 	info.enable_dualsense = ctx->enable_dualsense;
 	info.enable_idr_on_fec_failure = true;
-	info.video_profile_auto_downgrade = true;
-	info.packet_loss_max = 0.05;
+	info.video_profile_auto_downgrade = !ctx->disable_res_downgrade;
+	if (ctx->disable_bitrate_downgrade) {
+		info.packet_loss_max = 0.0;
+	} else {
+		int pct = ctx->packet_loss_max_pct;
+		if (pct < 0)
+			pct = 0;
+		if (pct > 100)
+			pct = 100;
+		info.packet_loss_max = (double)pct / 100.0;
+	}
 
 	if (!decode_key_field(ctx->regist_key_str, (uint8_t *)info.regist_key,
 			      sizeof(info.regist_key))) {
@@ -525,6 +540,9 @@ static void read_settings(chiaki_obs_source_t *ctx, obs_data_t *settings)
 	ctx->wake_on_connect = obs_data_get_bool(settings, S_WAKE_ON_CONNECT);
 	ctx->auto_connect = obs_data_get_bool(settings, S_AUTO_CONNECT);
 	ctx->enable_dualsense = obs_data_get_bool(settings, S_ENABLE_DUALSENSE);
+	ctx->disable_bitrate_downgrade = obs_data_get_bool(settings, S_DISABLE_BITRATE_DOWNGRADE);
+	ctx->packet_loss_max_pct = (int)obs_data_get_int(settings, S_PACKET_LOSS_MAX_PCT);
+	ctx->disable_res_downgrade = obs_data_get_bool(settings, S_DISABLE_RES_DOWNGRADE);
 	ctx->dump_raw = obs_data_get_bool(settings, S_DUMP_RAW);
 	ctx->dump_raw_path = bstrdup(obs_data_get_string(settings, S_DUMP_RAW_PATH));
 }
@@ -588,6 +606,9 @@ static void chiaki_obs_get_defaults(obs_data_t *defaults)
 	obs_data_set_default_bool(defaults, S_WAKE_ON_CONNECT, false);
 	obs_data_set_default_bool(defaults, S_AUTO_CONNECT, true);
 	obs_data_set_default_bool(defaults, S_ENABLE_DUALSENSE, false);
+	obs_data_set_default_bool(defaults, S_DISABLE_BITRATE_DOWNGRADE, false);
+	obs_data_set_default_int(defaults, S_PACKET_LOSS_MAX_PCT, 5);
+	obs_data_set_default_bool(defaults, S_DISABLE_RES_DOWNGRADE, false);
 	obs_data_set_default_bool(defaults, S_DUMP_RAW, false);
 }
 
@@ -1016,6 +1037,18 @@ static bool on_codec_changed(obs_properties_t *props, obs_property_t *property, 
 	return true;
 }
 
+static bool on_disable_bitrate_downgrade_changed(obs_properties_t *props,
+						   obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	obs_property_t *loss_pct = obs_properties_get(props, S_PACKET_LOSS_MAX_PCT);
+	if (loss_pct) {
+		bool disabled = obs_data_get_bool(settings, S_DISABLE_BITRATE_DOWNGRADE);
+		obs_property_set_enabled(loss_pct, !disabled);
+	}
+	return true;
+}
+
 static obs_properties_t *chiaki_obs_get_properties(void *data)
 {
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
@@ -1072,6 +1105,18 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 	obs_properties_add_bool(props, S_WAKE_ON_CONNECT, obs_module_text("WakeOnConnect"));
 	obs_properties_add_bool(props, S_AUTO_CONNECT, obs_module_text("AutoConnect"));
 	obs_properties_add_bool(props, S_ENABLE_DUALSENSE, obs_module_text("EnableDualSense"));
+
+	obs_property_t *no_bitrate_drop = obs_properties_add_bool(
+		props, S_DISABLE_BITRATE_DOWNGRADE, obs_module_text("DisableBitrateDowngrade"));
+	obs_property_set_modified_callback(no_bitrate_drop, on_disable_bitrate_downgrade_changed);
+
+	obs_property_t *loss_pct = obs_properties_add_int_slider(
+		props, S_PACKET_LOSS_MAX_PCT, obs_module_text("PacketLossMaxPct"), 0, 100, 1);
+	if (ctx && ctx->disable_bitrate_downgrade)
+		obs_property_set_enabled(loss_pct, false);
+
+	obs_properties_add_bool(props, S_DISABLE_RES_DOWNGRADE,
+				obs_module_text("DisableResDowngrade"));
 
 	obs_properties_add_bool(props, S_DUMP_RAW, obs_module_text("DumpRawBitstream"));
 	obs_properties_add_path(props, S_DUMP_RAW_PATH, obs_module_text("DumpRawPath"),
