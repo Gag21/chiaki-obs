@@ -1,0 +1,50 @@
+name: Build obs-chiaki-ng OBS Plugin
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    name: Build obs-chiaki-ng (Linux x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config \
+            libobs-dev libavcodec-dev libavutil-dev libavformat-dev \
+            libopus-dev libjson-c-dev libminiupnpc-dev libevent-dev \
+            libcurl4-openssl-dev libssl-dev python3-protobuf protobuf-compiler
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCHIAKI_ENABLE_TESTS=OFF \
+            -DCHIAKI_ENABLE_CLI=OFF \
+            -DCHIAKI_ENABLE_GUI=OFF \
+            -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF \
+            -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF \
+            -DCHIAKI_ENABLE_OBS_PLUGIN=ON \
+            -DCHIAKI_USE_SYSTEM_CURL=ON
+
+      - name: Build
+        run: cmake --build build --target obs-chiaki-ng
+
+      - name: Package
+        run: |
+          cmake --install build --prefix dist
+          tar -czf obs-chiaki-ng-linux-x86_64.tar.gz -C dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-chiaki-ng-linux-x86_64
+          path: obs-chiaki-ng-linux-x86_64.tar.gz

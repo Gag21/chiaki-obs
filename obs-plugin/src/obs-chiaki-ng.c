@@ -1,0 +1,815 @@
+// SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
+
+#include <obs-module.h>
+#include <util/platform.h>
+#include <util/threading.h>
+
+#include <chiaki/base64.h>
+#include <chiaki/common.h>
+#include <chiaki/discovery.h>
+#include <chiaki/ffmpegdecoder.h>
+#include <chiaki/log.h>
+#include <chiaki/opusdecoder.h>
+#include <chiaki/regist.h>
+#include <chiaki/session.h>
+
+#include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+OBS_DECLARE_MODULE()
+OBS_MODULE_USE_DEFAULT_LOCALE("obs-chiaki-ng", "en-US")
+
+#define S_HOST "host"
+#define S_IS_PS5 "is_ps5"
+#define S_REGIST_KEY "regist_key"
+#define S_MORNING_KEY "morning_key"
+#define S_PSN_ACCOUNT_ID "psn_account_id"
+#define S_REGIST_PIN "regist_pin"
+#define S_RESOLUTION "resolution"
+#define S_FPS "fps"
+#define S_CODEC "codec"
+#define S_BITRATE "bitrate"
+#define S_HW_DECODER "hw_decoder"
+#define S_WAKE_ON_CONNECT "wake_on_connect"
+#define S_AUTO_CONNECT "auto_connect"
+#define S_ENABLE_DUALSENSE "enable_dualsense"
+#define S_DUMP_RAW "dump_raw_bitstream"
+#define S_DUMP_RAW_PATH "raw_bitstream_path"
+
+typedef struct chiaki_obs_source {
+	obs_source_t *source;
+	ChiakiLog log;
+
+	pthread_mutex_t state_mutex;
+	bool running;
+	bool connected;
+
+	ChiakiSession session;
+	bool session_initialized;
+
+	ChiakiFfmpegDecoder video_decoder;
+	bool video_decoder_initialized;
+	AVFrame *sw_frame;
+
+	ChiakiOpusDecoder opus_decoder;
+	bool opus_decoder_initialized;
+	uint32_t audio_channels;
+	uint32_t audio_rate;
+
+	uint64_t video_start_ns;
+	uint64_t audio_start_ns;
+	uint64_t audio_samples_total;
+
+	/* Optional lossless raw Annex-B H.264/HEVC bitstream capture */
+	pthread_mutex_t dump_mutex;
+	FILE *dump_file;
+
+	/* Cached settings */
+	char *host;
+	bool is_ps5;
+	char *regist_key_str;
+	char *morning_key_str;
+	char *psn_account_id_str;
+	int resolution_preset;
+	int fps_preset;
+	int codec;
+	int bitrate_kbps;
+	char *hw_decoder;
+	bool wake_on_connect;
+	bool auto_connect;
+	bool enable_dualsense;
+	bool dump_raw;
+	char *dump_raw_path;
+} chiaki_obs_source_t;
+
+static void chiaki_obs_log_cb(ChiakiLogLevel level, const char *msg, void *user)
+{
+	UNUSED_PARAMETER(user);
+	int obs_level = LOG_INFO;
+	switch (level) {
+	case CHIAKI_LOG_ERROR:
+		obs_level = LOG_ERROR;
+		break;
+	case CHIAKI_LOG_WARNING:
+		obs_level = LOG_WARNING;
+		break;
+	case CHIAKI_LOG_INFO:
+		obs_level = LOG_INFO;
+		break;
+	case CHIAKI_LOG_VERBOSE:
+	case CHIAKI_LOG_DEBUG:
+		obs_level = LOG_DEBUG;
+		break;
+	}
+	blog(obs_level, "[obs-chiaki-ng] %s", msg);
+}
+
+static enum video_format av_pix_fmt_to_obs(enum AVPixelFormat pix_fmt)
+{
+	switch (pix_fmt) {
+	case AV_PIX_FMT_YUV420P:
+	case AV_PIX_FMT_YUVJ420P:
+		return VIDEO_FORMAT_I420;
+	case AV_PIX_FMT_NV12:
+		return VIDEO_FORMAT_NV12;
+	case AV_PIX_FMT_P010LE:
+		return VIDEO_FORMAT_P010;
+	case AV_PIX_FMT_YUV420P10LE:
+		return VIDEO_FORMAT_I010;
+	case AV_PIX_FMT_YUV444P:
+	case AV_PIX_FMT_YUVJ444P:
+		return VIDEO_FORMAT_I444;
+	case AV_PIX_FMT_BGRA:
+		return VIDEO_FORMAT_BGRA;
+	case AV_PIX_FMT_RGBA:
+		return VIDEO_FORMAT_RGBA;
+	default:
+		return VIDEO_FORMAT_NONE;
+	}
+}
+
+static enum speaker_layout channels_to_obs_speakers(uint32_t channels)
+{
+	switch (channels) {
+	case 1:
+		return SPEAKERS_MONO;
+	case 2:
+		return SPEAKERS_STEREO;
+	case 3:
+		return SPEAKERS_2POINT1;
+	case 4:
+		return SPEAKERS_4POINT0;
+	case 5:
+		return SPEAKERS_4POINT1;
+	case 6:
+		return SPEAKERS_5POINT1;
+	case 8:
+		return SPEAKERS_7POINT1;
+	default:
+		return SPEAKERS_STEREO;
+	}
+}
+
+static void on_video_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
+{
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
+	int32_t frames_lost = 0;
+	ChiakiFfmpegFrame cframe = chiaki_ffmpeg_decoder_pull_frame(decoder, &frames_lost);
+	if (!cframe.frame)
+		return;
+
+	AVFrame *src = cframe.frame;
+	const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((enum AVPixelFormat)src->format);
+	if (desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
+		if (!ctx->sw_frame)
+			ctx->sw_frame = av_frame_alloc();
+		if (ctx->sw_frame) {
+			av_frame_unref(ctx->sw_frame);
+			if (av_hwframe_transfer_data(ctx->sw_frame, src, 0) == 0) {
+				av_frame_copy_props(ctx->sw_frame, src);
+				src = ctx->sw_frame;
+			}
+		}
+	}
+
+	enum video_format obs_fmt = av_pix_fmt_to_obs((enum AVPixelFormat)src->format);
+	if (obs_fmt == VIDEO_FORMAT_NONE) {
+		blog(LOG_WARNING, "[obs-chiaki-ng] Unsupported AVPixelFormat: %d", src->format);
+		av_frame_free(&cframe.frame);
+		return;
+	}
+
+	struct obs_source_frame obs_frame;
+	memset(&obs_frame, 0, sizeof(obs_frame));
+	obs_frame.format = obs_fmt;
+	obs_frame.width = (uint32_t)src->width;
+	obs_frame.height = (uint32_t)src->height;
+
+	for (int i = 0; i < MAX_AV_PLANES; i++) {
+		obs_frame.data[i] = src->data[i];
+		obs_frame.linesize[i] = (uint32_t)src->linesize[i];
+	}
+
+	uint64_t now_ns = os_gettime_ns();
+	if (ctx->video_start_ns == 0)
+		ctx->video_start_ns = now_ns;
+	if (cframe.pts > 0.0)
+		obs_frame.timestamp = ctx->video_start_ns + (uint64_t)(cframe.pts * 1000000000.0);
+	else
+		obs_frame.timestamp = now_ns;
+
+	enum video_colorspace cs = VIDEO_CS_709;
+	if (src->colorspace == AVCOL_SPC_BT2020_NCL || src->colorspace == AVCOL_SPC_BT2020_CL ||
+	    src->color_trc == AVCOL_TRC_SMPTE2084) {
+		cs = VIDEO_CS_2100_PQ;
+	} else if (src->colorspace == AVCOL_SPC_SMPTE170M || src->colorspace == AVCOL_SPC_BT470BG) {
+		cs = VIDEO_CS_601;
+	}
+
+	enum video_range_type range =
+		(src->color_range == AVCOL_RANGE_JPEG) ? VIDEO_RANGE_FULL : VIDEO_RANGE_PARTIAL;
+	obs_frame.full_range = (range == VIDEO_RANGE_FULL);
+
+	video_format_get_parameters_for_format(
+		cs, range, obs_fmt, obs_frame.color_matrix, obs_frame.color_range_min,
+		obs_frame.color_range_max);
+
+	obs_source_output_video(ctx->source, &obs_frame);
+	av_frame_free(&cframe.frame);
+}
+
+static bool on_video_sample(uint8_t *buf, size_t buf_size, int32_t frames_lost,
+			    bool frame_recovered, void *user)
+{
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
+
+	pthread_mutex_lock(&ctx->dump_mutex);
+	if (ctx->dump_file && buf && buf_size > 0)
+		fwrite(buf, 1, buf_size, ctx->dump_file);
+	pthread_mutex_unlock(&ctx->dump_mutex);
+
+	return chiaki_ffmpeg_decoder_video_sample_cb(
+		buf, buf_size, frames_lost, frame_recovered, &ctx->video_decoder);
+}
+
+static void on_audio_settings(uint32_t channels, uint32_t rate, void *user)
+{
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
+	ctx->audio_channels = channels;
+	ctx->audio_rate = rate;
+	blog(LOG_INFO, "[obs-chiaki-ng] Audio stream: %u Hz, %u channels", rate, channels);
+}
+
+static void on_audio_frame(int16_t *buf, size_t samples_count, void *user)
+{
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
+	if (!buf || samples_count == 0 || ctx->audio_rate == 0)
+		return;
+
+	struct obs_source_audio audio;
+	memset(&audio, 0, sizeof(audio));
+	audio.data[0] = (const uint8_t *)buf;
+	audio.frames = (uint32_t)samples_count;
+	audio.speakers = channels_to_obs_speakers(ctx->audio_channels);
+	audio.format = AUDIO_FORMAT_16BIT;
+	audio.samples_per_sec = ctx->audio_rate;
+
+	if (ctx->audio_start_ns == 0)
+		ctx->audio_start_ns = os_gettime_ns();
+	audio.timestamp = ctx->audio_start_ns +
+			  (ctx->audio_samples_total * 1000000000ULL) / ctx->audio_rate;
+	ctx->audio_samples_total += samples_count;
+
+	obs_source_output_audio(ctx->source, &audio);
+}
+
+static void on_session_event(ChiakiEvent *event, void *user)
+{
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
+	switch (event->type) {
+	case CHIAKI_EVENT_CONNECTED:
+		blog(LOG_INFO, "[obs-chiaki-ng] Connected to console!");
+		ctx->connected = true;
+		break;
+	case CHIAKI_EVENT_QUIT:
+		blog(LOG_INFO, "[obs-chiaki-ng] Session quit: %s (%s)",
+		     chiaki_quit_reason_string(event->quit.reason),
+		     event->quit.reason_str ? event->quit.reason_str : "");
+		ctx->connected = false;
+		ctx->running = false;
+		break;
+	case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
+		blog(LOG_WARNING, "[obs-chiaki-ng] Console requested login PIN");
+		break;
+	default:
+		break;
+	}
+}
+
+static bool decode_key_field(const char *str, uint8_t *out, size_t out_len)
+{
+	if (!str || !str[0])
+		return false;
+	size_t len = strlen(str);
+	if (len == out_len) {
+		memcpy(out, str, out_len);
+		return true;
+	}
+	size_t decoded_sz = out_len;
+	if (chiaki_base64_decode(str, len, out, &decoded_sz) == CHIAKI_ERR_SUCCESS &&
+	    decoded_sz == out_len) {
+		return true;
+	}
+	return false;
+}
+
+static void stop_stream(chiaki_obs_source_t *ctx)
+{
+	pthread_mutex_lock(&ctx->state_mutex);
+
+	if (ctx->session_initialized) {
+		chiaki_session_stop(&ctx->session);
+		chiaki_session_join(&ctx->session);
+		chiaki_session_fini(&ctx->session);
+		ctx->session_initialized = false;
+	}
+
+	if (ctx->video_decoder_initialized) {
+		chiaki_ffmpeg_decoder_fini(&ctx->video_decoder);
+		ctx->video_decoder_initialized = false;
+	}
+
+	if (ctx->sw_frame) {
+		av_frame_free(&ctx->sw_frame);
+		ctx->sw_frame = NULL;
+	}
+
+	if (ctx->opus_decoder_initialized) {
+		chiaki_opus_decoder_fini(&ctx->opus_decoder);
+		ctx->opus_decoder_initialized = false;
+	}
+
+	pthread_mutex_lock(&ctx->dump_mutex);
+	if (ctx->dump_file) {
+		fclose(ctx->dump_file);
+		ctx->dump_file = NULL;
+	}
+	pthread_mutex_unlock(&ctx->dump_mutex);
+
+	ctx->running = false;
+	ctx->connected = false;
+	ctx->video_start_ns = 0;
+	ctx->audio_start_ns = 0;
+	ctx->audio_samples_total = 0;
+
+	pthread_mutex_unlock(&ctx->state_mutex);
+}
+
+static bool start_stream(chiaki_obs_source_t *ctx)
+{
+	stop_stream(ctx);
+
+	pthread_mutex_lock(&ctx->state_mutex);
+
+	if (!ctx->host || !ctx->host[0]) {
+		blog(LOG_WARNING, "[obs-chiaki-ng] Host IP is empty, cannot connect.");
+		pthread_mutex_unlock(&ctx->state_mutex);
+		return false;
+	}
+
+	ChiakiConnectInfo info;
+	memset(&info, 0, sizeof(info));
+	info.ps5 = ctx->is_ps5;
+	info.host = ctx->host;
+	info.enable_dualsense = ctx->enable_dualsense;
+	info.enable_idr_on_fec_failure = true;
+
+	if (!decode_key_field(ctx->regist_key_str, (uint8_t *)info.regist_key,
+			      sizeof(info.regist_key))) {
+		blog(LOG_WARNING,
+		     "[obs-chiaki-ng] Registration key missing or invalid (expected 16-byte ASCII or Base64).");
+		pthread_mutex_unlock(&ctx->state_mutex);
+		return false;
+	}
+
+	if (ctx->morning_key_str && ctx->morning_key_str[0]) {
+		decode_key_field(ctx->morning_key_str, info.morning, sizeof(info.morning));
+	}
+
+	if (ctx->psn_account_id_str && ctx->psn_account_id_str[0]) {
+		size_t sz = sizeof(info.psn_account_id);
+		chiaki_base64_decode(ctx->psn_account_id_str, strlen(ctx->psn_account_id_str),
+				     info.psn_account_id, &sz);
+	}
+
+	chiaki_connect_video_profile_preset(
+		&info.video_profile, (ChiakiVideoResolutionPreset)ctx->resolution_preset,
+		(ChiakiVideoFPSPreset)ctx->fps_preset);
+	info.video_profile.codec = (ChiakiCodec)ctx->codec;
+	if (ctx->bitrate_kbps > 0)
+		info.video_profile.bitrate = (unsigned int)ctx->bitrate_kbps;
+
+	if (ctx->wake_on_connect) {
+		uint64_t cred = strtoull(info.regist_key, NULL, 16);
+		chiaki_discovery_wakeup(&ctx->log, NULL, ctx->host, cred, ctx->is_ps5);
+	}
+
+	const char *hw_name =
+		(ctx->hw_decoder && ctx->hw_decoder[0] && strcmp(ctx->hw_decoder, "none") != 0)
+			? ctx->hw_decoder
+			: NULL;
+
+	ChiakiErrorCode err = chiaki_ffmpeg_decoder_init(
+		&ctx->video_decoder, &ctx->log, info.video_profile.codec,
+		info.video_profile.max_fps, hw_name, NULL, on_video_frame_available, ctx);
+	if (err != CHIAKI_ERR_SUCCESS) {
+		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to init FFmpeg decoder: %s",
+		     chiaki_error_string(err));
+		pthread_mutex_unlock(&ctx->state_mutex);
+		return false;
+	}
+	ctx->video_decoder_initialized = true;
+
+	chiaki_opus_decoder_init(&ctx->opus_decoder, &ctx->log);
+	chiaki_opus_decoder_set_cb(&ctx->opus_decoder, on_audio_settings, on_audio_frame, ctx);
+	ctx->opus_decoder_initialized = true;
+
+	if (ctx->dump_raw && ctx->dump_raw_path && ctx->dump_raw_path[0]) {
+		pthread_mutex_lock(&ctx->dump_mutex);
+		ctx->dump_file = fopen(ctx->dump_raw_path, "wb");
+		if (!ctx->dump_file)
+			blog(LOG_WARNING, "[obs-chiaki-ng] Failed to open raw bitstream path: %s",
+			     ctx->dump_raw_path);
+		else
+			blog(LOG_INFO, "[obs-chiaki-ng] Recording raw bitstream to: %s",
+			     ctx->dump_raw_path);
+		pthread_mutex_unlock(&ctx->dump_mutex);
+	}
+
+	err = chiaki_session_init(&ctx->session, &info, &ctx->log);
+	if (err != CHIAKI_ERR_SUCCESS) {
+		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to init Chiaki session: %s",
+		     chiaki_error_string(err));
+		pthread_mutex_unlock(&ctx->state_mutex);
+		stop_stream(ctx);
+		return false;
+	}
+	ctx->session_initialized = true;
+
+	chiaki_session_set_event_cb(&ctx->session, on_session_event, ctx);
+	chiaki_session_set_video_sample_cb(&ctx->session, on_video_sample, ctx);
+
+	ChiakiAudioSink audio_sink;
+	chiaki_opus_decoder_get_sink(&ctx->opus_decoder, &audio_sink);
+	chiaki_session_set_audio_sink(&ctx->session, &audio_sink);
+
+	err = chiaki_session_start(&ctx->session);
+	if (err != CHIAKI_ERR_SUCCESS) {
+		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to start Chiaki session: %s",
+		     chiaki_error_string(err));
+		pthread_mutex_unlock(&ctx->state_mutex);
+		stop_stream(ctx);
+		return false;
+	}
+
+	ctx->running = true;
+	pthread_mutex_unlock(&ctx->state_mutex);
+	return true;
+}
+
+static void read_settings(chiaki_obs_source_t *ctx, obs_data_t *settings)
+{
+	bfree(ctx->host);
+	bfree(ctx->regist_key_str);
+	bfree(ctx->morning_key_str);
+	bfree(ctx->psn_account_id_str);
+	bfree(ctx->hw_decoder);
+	bfree(ctx->dump_raw_path);
+
+	ctx->host = bstrdup(obs_data_get_string(settings, S_HOST));
+	ctx->is_ps5 = obs_data_get_bool(settings, S_IS_PS5);
+	ctx->regist_key_str = bstrdup(obs_data_get_string(settings, S_REGIST_KEY));
+	ctx->morning_key_str = bstrdup(obs_data_get_string(settings, S_MORNING_KEY));
+	ctx->psn_account_id_str = bstrdup(obs_data_get_string(settings, S_PSN_ACCOUNT_ID));
+	ctx->resolution_preset = (int)obs_data_get_int(settings, S_RESOLUTION);
+	ctx->fps_preset = (int)obs_data_get_int(settings, S_FPS);
+	ctx->codec = (int)obs_data_get_int(settings, S_CODEC);
+	ctx->bitrate_kbps = (int)obs_data_get_int(settings, S_BITRATE);
+	ctx->hw_decoder = bstrdup(obs_data_get_string(settings, S_HW_DECODER));
+	ctx->wake_on_connect = obs_data_get_bool(settings, S_WAKE_ON_CONNECT);
+	ctx->auto_connect = obs_data_get_bool(settings, S_AUTO_CONNECT);
+	ctx->enable_dualsense = obs_data_get_bool(settings, S_ENABLE_DUALSENSE);
+	ctx->dump_raw = obs_data_get_bool(settings, S_DUMP_RAW);
+	ctx->dump_raw_path = bstrdup(obs_data_get_string(settings, S_DUMP_RAW_PATH));
+}
+
+static const char *chiaki_obs_get_name(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	return obs_module_text("ChiakiSourceName");
+}
+
+static void *chiaki_obs_create(obs_data_t *settings, obs_source_t *source)
+{
+	chiaki_obs_source_t *ctx = bzalloc(sizeof(chiaki_obs_source_t));
+	ctx->source = source;
+	pthread_mutex_init(&ctx->state_mutex, NULL);
+	pthread_mutex_init(&ctx->dump_mutex, NULL);
+	chiaki_log_init(&ctx->log, CHIAKI_LOG_ALL, chiaki_obs_log_cb, ctx);
+
+	read_settings(ctx, settings);
+	if (ctx->auto_connect && ctx->host && ctx->host[0] && ctx->regist_key_str &&
+	    ctx->regist_key_str[0]) {
+		start_stream(ctx);
+	}
+	return ctx;
+}
+
+static void chiaki_obs_destroy(void *data)
+{
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+	stop_stream(ctx);
+
+	bfree(ctx->host);
+	bfree(ctx->regist_key_str);
+	bfree(ctx->morning_key_str);
+	bfree(ctx->psn_account_id_str);
+	bfree(ctx->hw_decoder);
+	bfree(ctx->dump_raw_path);
+
+	pthread_mutex_destroy(&ctx->state_mutex);
+	pthread_mutex_destroy(&ctx->dump_mutex);
+	bfree(ctx);
+}
+
+static void chiaki_obs_update(void *data, obs_data_t *settings)
+{
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+	bool was_running = ctx->running;
+	read_settings(ctx, settings);
+	if (was_running)
+		start_stream(ctx);
+}
+
+static void chiaki_obs_get_defaults(obs_data_t *defaults)
+{
+	obs_data_set_default_bool(defaults, S_IS_PS5, true);
+	obs_data_set_default_int(defaults, S_RESOLUTION, CHIAKI_VIDEO_RESOLUTION_PRESET_1080p);
+	obs_data_set_default_int(defaults, S_FPS, CHIAKI_VIDEO_FPS_PRESET_60);
+	obs_data_set_default_int(defaults, S_CODEC, CHIAKI_CODEC_H265);
+	obs_data_set_default_int(defaults, S_BITRATE, 30000);
+	obs_data_set_default_string(defaults, S_HW_DECODER, "none");
+	obs_data_set_default_bool(defaults, S_WAKE_ON_CONNECT, false);
+	obs_data_set_default_bool(defaults, S_AUTO_CONNECT, true);
+	obs_data_set_default_bool(defaults, S_ENABLE_DUALSENSE, false);
+	obs_data_set_default_bool(defaults, S_DUMP_RAW, false);
+}
+
+typedef struct discover_ctx {
+	char discovered_host[256];
+	bool found;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+} discover_ctx_t;
+
+static void on_discover_host(ChiakiDiscoveryHost *host, void *user)
+{
+	discover_ctx_t *dctx = (discover_ctx_t *)user;
+	if (!host || !host->host_addr)
+		return;
+	blog(LOG_INFO, "[obs-chiaki-ng] Discovered %s (%s) at %s",
+	     host->host_name ? host->host_name : "PlayStation",
+	     chiaki_discovery_host_is_ps5(host) ? "PS5" : "PS4", host->host_addr);
+	pthread_mutex_lock(&dctx->mutex);
+	if (!dctx->found) {
+		snprintf(dctx->discovered_host, sizeof(dctx->discovered_host), "%s",
+			 host->host_addr);
+		dctx->found = true;
+		pthread_cond_signal(&dctx->cond);
+	}
+	pthread_mutex_unlock(&dctx->mutex);
+}
+
+static bool btn_discover_cb(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+
+	ChiakiDiscovery discovery;
+	if (chiaki_discovery_init(&discovery, &ctx->log, AF_INET) != CHIAKI_ERR_SUCCESS)
+		return false;
+
+	discover_ctx_t dctx;
+	memset(&dctx, 0, sizeof(dctx));
+	pthread_mutex_init(&dctx.mutex, NULL);
+	pthread_cond_init(&dctx.cond, NULL);
+
+	ChiakiDiscoveryThread dthread;
+	if (chiaki_discovery_thread_start_oneshot(&dthread, &discovery, on_discover_host, &dctx) ==
+	    CHIAKI_ERR_SUCCESS) {
+		os_sleep_ms(1200);
+		chiaki_discovery_thread_stop(&dthread);
+	}
+	chiaki_discovery_fini(&discovery);
+
+	if (dctx.found) {
+		obs_data_t *settings = obs_source_get_settings(ctx->source);
+		obs_data_set_string(settings, S_HOST, dctx.discovered_host);
+		obs_data_release(settings);
+	}
+
+	pthread_mutex_destroy(&dctx.mutex);
+	pthread_cond_destroy(&dctx.cond);
+	return dctx.found;
+}
+
+typedef struct regist_sync_ctx {
+	bool done;
+	bool success;
+	ChiakiRegisteredHost host;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+} regist_sync_ctx_t;
+
+static void on_regist_event(ChiakiRegistEvent *event, void *user)
+{
+	regist_sync_ctx_t *rctx = (regist_sync_ctx_t *)user;
+	pthread_mutex_lock(&rctx->mutex);
+	if (event->type == CHIAKI_REGIST_EVENT_TYPE_FINISHED_SUCCESS && event->registered_host) {
+		rctx->host = *event->registered_host;
+		rctx->success = true;
+	}
+	rctx->done = true;
+	pthread_cond_signal(&rctx->cond);
+	pthread_mutex_unlock(&rctx->mutex);
+}
+
+static bool btn_register_cb(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+	obs_data_t *settings = obs_source_get_settings(ctx->source);
+
+	const char *host = obs_data_get_string(settings, S_HOST);
+	const char *psn_id_b64 = obs_data_get_string(settings, S_PSN_ACCOUNT_ID);
+	uint32_t pin = (uint32_t)obs_data_get_int(settings, S_REGIST_PIN);
+	bool is_ps5 = obs_data_get_bool(settings, S_IS_PS5);
+
+	if (!host || !host[0] || pin == 0) {
+		blog(LOG_WARNING, "[obs-chiaki-ng] Host and 8-digit PIN are required to register.");
+		obs_data_release(settings);
+		return false;
+	}
+
+	ChiakiRegistInfo rinfo;
+	memset(&rinfo, 0, sizeof(rinfo));
+	rinfo.target = is_ps5 ? CHIAKI_TARGET_PS5_1 : CHIAKI_TARGET_PS4_10;
+	rinfo.host = host;
+	rinfo.pin = pin;
+	if (psn_id_b64 && psn_id_b64[0]) {
+		size_t sz = sizeof(rinfo.psn_account_id);
+		chiaki_base64_decode(psn_id_b64, strlen(psn_id_b64), rinfo.psn_account_id, &sz);
+	}
+
+	regist_sync_ctx_t rctx;
+	memset(&rctx, 0, sizeof(rctx));
+	pthread_mutex_init(&rctx.mutex, NULL);
+	pthread_cond_init(&rctx.cond, NULL);
+
+	ChiakiRegist regist;
+	if (chiaki_regist_start(&regist, &ctx->log, &rinfo, on_regist_event, &rctx) ==
+	    CHIAKI_ERR_SUCCESS) {
+		pthread_mutex_lock(&rctx.mutex);
+		while (!rctx.done)
+			pthread_cond_wait(&rctx.cond, &rctx.mutex);
+		pthread_mutex_unlock(&rctx.mutex);
+		chiaki_regist_fini(&regist);
+	}
+
+	bool updated = false;
+	if (rctx.success) {
+		char key_b64[64] = {0};
+		char morning_b64[64] = {0};
+		chiaki_base64_encode((const uint8_t *)rctx.host.rp_regist_key,
+				     sizeof(rctx.host.rp_regist_key), key_b64, sizeof(key_b64));
+		chiaki_base64_encode(rctx.host.rp_key, sizeof(rctx.host.rp_key), morning_b64,
+				     sizeof(morning_b64));
+		obs_data_set_string(settings, S_REGIST_KEY, key_b64);
+		obs_data_set_string(settings, S_MORNING_KEY, morning_b64);
+		blog(LOG_INFO, "[obs-chiaki-ng] Registered console '%s' successfully!",
+		     rctx.host.server_nickname);
+		updated = true;
+	} else {
+		blog(LOG_ERROR, "[obs-chiaki-ng] Console registration failed.");
+	}
+
+	pthread_mutex_destroy(&rctx.mutex);
+	pthread_cond_destroy(&rctx.cond);
+	obs_data_release(settings);
+	return updated;
+}
+
+static bool btn_connect_cb(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+	obs_data_t *settings = obs_source_get_settings(ctx->source);
+	read_settings(ctx, settings);
+	obs_data_release(settings);
+	start_stream(ctx);
+	return false;
+}
+
+static bool btn_disconnect_cb(obs_properties_t *props, obs_property_t *property, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(property);
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+	stop_stream(ctx);
+	return false;
+}
+
+static obs_properties_t *chiaki_obs_get_properties(void *data)
+{
+	UNUSED_PARAMETER(data);
+	obs_properties_t *props = obs_properties_create();
+
+	obs_properties_add_text(props, S_HOST, obs_module_text("Host"), OBS_TEXT_DEFAULT);
+	obs_properties_add_button(props, "discover_btn", obs_module_text("DiscoverButton"),
+				  btn_discover_cb);
+	obs_properties_add_bool(props, S_IS_PS5, obs_module_text("IsPS5"));
+
+	obs_properties_add_text(props, S_REGIST_KEY, obs_module_text("RegistKey"),
+				OBS_TEXT_PASSWORD);
+	obs_properties_add_text(props, S_MORNING_KEY, obs_module_text("MorningKey"),
+				OBS_TEXT_PASSWORD);
+	obs_properties_add_text(props, S_PSN_ACCOUNT_ID, obs_module_text("PsnAccountId"),
+				OBS_TEXT_DEFAULT);
+	obs_properties_add_int(props, S_REGIST_PIN, obs_module_text("RegistPin"), 0, 99999999, 1);
+	obs_properties_add_button(props, "register_btn", obs_module_text("RegisterButton"),
+				  btn_register_cb);
+
+	obs_property_t *res = obs_properties_add_list(
+		props, S_RESOLUTION, obs_module_text("Resolution"), OBS_COMBO_TYPE_LIST,
+		OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(res, "1080p (1920x1080)", CHIAKI_VIDEO_RESOLUTION_PRESET_1080p);
+	obs_property_list_add_int(res, "720p (1280x720)", CHIAKI_VIDEO_RESOLUTION_PRESET_720p);
+	obs_property_list_add_int(res, "540p (960x540)", CHIAKI_VIDEO_RESOLUTION_PRESET_540p);
+	obs_property_list_add_int(res, "360p (640x360)", CHIAKI_VIDEO_RESOLUTION_PRESET_360p);
+
+	obs_property_t *fps = obs_properties_add_list(props, S_FPS, obs_module_text("FPS"),
+						      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(fps, "60 fps", CHIAKI_VIDEO_FPS_PRESET_60);
+	obs_property_list_add_int(fps, "30 fps", CHIAKI_VIDEO_FPS_PRESET_30);
+
+	obs_property_t *codec = obs_properties_add_list(props, S_CODEC, obs_module_text("Codec"),
+							OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(codec, "H.265 / HEVC (PS5)", CHIAKI_CODEC_H265);
+	obs_property_list_add_int(codec, "H.265 / HEVC HDR (10-bit)", CHIAKI_CODEC_H265_HDR);
+	obs_property_list_add_int(codec, "H.264 / AVC", CHIAKI_CODEC_H264);
+
+	obs_properties_add_int(props, S_BITRATE, obs_module_text("Bitrate"), 2000, 100000, 1000);
+
+	obs_property_t *hw = obs_properties_add_list(
+		props, S_HW_DECODER, obs_module_text("HwDecoder"), OBS_COMBO_TYPE_EDITABLE,
+		OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(hw, "Software (Lossless CPU YUV)", "none");
+	obs_property_list_add_string(hw, "D3D11VA (Windows)", "d3d11va");
+	obs_property_list_add_string(hw, "DXVA2 (Windows)", "dxva2");
+	obs_property_list_add_string(hw, "CUDA / NVDEC", "cuda");
+	obs_property_list_add_string(hw, "VA-API (Linux)", "vaapi");
+	obs_property_list_add_string(hw, "VideoToolbox (macOS)", "videotoolbox");
+
+	obs_properties_add_bool(props, S_WAKE_ON_CONNECT, obs_module_text("WakeOnConnect"));
+	obs_properties_add_bool(props, S_AUTO_CONNECT, obs_module_text("AutoConnect"));
+	obs_properties_add_bool(props, S_ENABLE_DUALSENSE, obs_module_text("EnableDualSense"));
+
+	obs_properties_add_bool(props, S_DUMP_RAW, obs_module_text("DumpRawBitstream"));
+	obs_properties_add_path(props, S_DUMP_RAW_PATH, obs_module_text("DumpRawPath"),
+				OBS_PATH_FILE_SAVE,
+				"Raw Video Bitstream (*.h265 *.h264);;All Files (*.*)", NULL);
+
+	obs_properties_add_button(props, "connect_btn", obs_module_text("ConnectButton"),
+				  btn_connect_cb);
+	obs_properties_add_button(props, "disconnect_btn", obs_module_text("DisconnectButton"),
+				  btn_disconnect_cb);
+
+	return props;
+}
+
+static struct obs_source_info chiaki_obs_source_info = {
+	.id = "chiaki_ng_source",
+	.type = OBS_SOURCE_TYPE_INPUT,
+	.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE,
+	.get_name = chiaki_obs_get_name,
+	.create = chiaki_obs_create,
+	.destroy = chiaki_obs_destroy,
+	.update = chiaki_obs_update,
+	.get_defaults = chiaki_obs_get_defaults,
+	.get_properties = chiaki_obs_get_properties,
+};
+
+bool obs_module_load(void)
+{
+	ChiakiErrorCode err = chiaki_lib_init();
+	if (err != CHIAKI_ERR_SUCCESS) {
+		blog(LOG_ERROR, "[obs-chiaki-ng] chiaki_lib_init() failed: %s",
+		     chiaki_error_string(err));
+		return false;
+	}
+	obs_register_source(&chiaki_obs_source_info);
+	blog(LOG_INFO, "[obs-chiaki-ng] Loaded PlayStation Remote Play direct capture plugin");
+	return true;
+}
+
+void obs_module_unload(void)
+{
+	blog(LOG_INFO, "[obs-chiaki-ng] Unloaded");
+}

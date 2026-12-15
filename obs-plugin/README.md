@@ -1,0 +1,55 @@
+# obs-chiaki-ng — Direct PS5/PS4 Remote Play OBS Plugin
+
+`obs-chiaki-ng` is an OBS Studio source plugin fork of `chiaki-ng` that connects directly to a PlayStation 5 (or PS4) over Remote Play using `chiaki-lib`, decodes the video/audio stream with FFmpeg + Opus, and feeds raw uncompressed frames directly into OBS Studio (`obs_source_output_video` / `obs_source_output_audio`).
+
+## Why a Direct OBS Plugin?
+- **No Window/Display Capture overhead**: Eliminates desktop compositor frame-pacing jitter, DPI scaling, and RGB→YUV→RGB re-conversion.
+- **Lossless stream capture**: Passes decoded `I420` / `NV12` / `P010` (10-bit HDR) / `I010` video frames and 16-bit PCM audio directly into OBS's pipeline.
+- **Optional zero-decode bitstream dump**: Can simultaneously save the raw H.265/HEVC or H.264 Annex-B video stream from the PS5 to disk without re-encoding.
+- **Built-in Discovery & Pairing**: Discover your PS5/PS4 on the LAN and register it with an 8-digit Remote Play PIN directly inside OBS Source Properties.
+
+## Building
+
+### Linux (Ubuntu / Debian)
+```bash
+sudo apt-get install -y \
+  build-essential cmake ninja-build pkg-config \
+  libobs-dev libavcodec-dev libavutil-dev libavformat-dev \
+  libopus-dev libjson-c-dev libminiupnpc-dev libevent-dev \
+  libcurl4-openssl-dev libssl-dev python3-protobuf protobuf-compiler
+
+cmake -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCHIAKI_ENABLE_TESTS=OFF \
+  -DCHIAKI_ENABLE_CLI=OFF \
+  -DCHIAKI_ENABLE_GUI=OFF \
+  -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF \
+  -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF \
+  -DCHIAKI_ENABLE_OBS_PLUGIN=ON \
+  -DCHIAKI_USE_SYSTEM_CURL=ON
+
+cmake --build build --target obs-chiaki-ng
+cmake --install build --prefix ~/.config/obs-studio/plugins/obs-chiaki-ng
+```
+
+### Windows
+Requires `libobs` (from OBS Studio SDK), FFmpeg (`avcodec`, `avutil`), `opus`, `json-c`, `miniupnpc`, `libevent`, `curl`, `openssl`, and `python3-protobuf`:
+```powershell
+cmake -B build -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DCHIAKI_ENABLE_TESTS=OFF `
+  -DCHIAKI_ENABLE_CLI=OFF `
+  -DCHIAKI_ENABLE_GUI=OFF `
+  -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF `
+  -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF `
+  -DCHIAKI_ENABLE_OBS_PLUGIN=ON
+cmake --build build --target obs-chiaki-ng
+```
+Copy `obs-chiaki-ng.dll` into `C:\Program Files\obs-studio\obs-plugins\64bit\` (or `%APPDATA%\obs-studio\plugins\obs-chiaki-ng\bin\64bit\`) and `obs-plugin/data/` into `obs-plugins/obs-chiaki-ng/` data folder.
+
+## Usage in OBS Studio
+1. Add a new source → **PlayStation Remote Play (chiaki-ng)**.
+2. Click **Discover PS5/PS4 on LAN** (or enter your console's IP).
+3. Enter your **PSN Account ID (Base64)** and the **8-Digit Remote Play PIN** from PS5 *Settings → System → Remote Play → Link Device*, then click **Pair / Register Console**.
+4. Choose **1080p**, **60 fps**, **H.265 / HEVC (PS5)** (or **H.265 / HEVC HDR (10-bit)**), and set a high bitrate (e.g. `30000`–`50000` kbps on Ethernet).
+5. Click **Connect / Reconnect**.
