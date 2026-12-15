@@ -192,9 +192,15 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_init(ChiakiSession *session, Chiaki
 	if(err != CHIAKI_ERR_SUCCESS)
 		goto error_state_cond;
 
+	err = chiaki_mutex_init(&session->live_cfg_mutex, false);
+	if(err != CHIAKI_ERR_SUCCESS)
+		goto error_live_cfg_mutex;
+	session->live_packet_loss_max = connect_info->packet_loss_max;
+	session->live_low_latency_audio = connect_info->low_latency_audio;
+
 	err = chiaki_stop_pipe_init(&session->stop_pipe);
 	if(err != CHIAKI_ERR_SUCCESS)
-		goto error_state_mutex;
+		goto error_live_cfg_fini;
 
 	chiaki_mutex_lock(&session->state_mutex);
 	session->should_stop = false;
@@ -271,6 +277,9 @@ error_ctrl:
 	chiaki_ctrl_fini(&session->ctrl);
 error_stop_pipe:
 	chiaki_stop_pipe_fini(&session->stop_pipe);
+error_live_cfg_fini:
+	chiaki_mutex_fini(&session->live_cfg_mutex);
+error_live_cfg_mutex:
 error_state_mutex:
 	chiaki_mutex_fini(&session->state_mutex);
 error_state_cond:
@@ -298,6 +307,7 @@ CHIAKI_EXPORT void chiaki_session_fini(ChiakiSession *session)
 		chiaki_holepunch_session_fini(session->holepunch_session);
 	chiaki_stop_pipe_fini(&session->stop_pipe);
 	chiaki_cond_fini(&session->state_cond);
+	chiaki_mutex_fini(&session->live_cfg_mutex);
 	chiaki_mutex_fini(&session->state_mutex);
 	freeaddrinfo(session->connect_info.host_addrinfos);
 }
@@ -334,6 +344,54 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_join(ChiakiSession *session)
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_request_idr(ChiakiSession *session)
 {
 	return stream_connection_send_idr_request(&session->stream_connection);
+}
+
+CHIAKI_EXPORT void chiaki_session_set_packet_loss_max(ChiakiSession *session, double packet_loss_max)
+{
+	if(!session)
+		return;
+	if(chiaki_mutex_lock(&session->live_cfg_mutex) == CHIAKI_ERR_SUCCESS)
+	{
+		session->live_packet_loss_max = packet_loss_max;
+		chiaki_mutex_unlock(&session->live_cfg_mutex);
+	}
+}
+
+CHIAKI_EXPORT double chiaki_session_get_packet_loss_max(ChiakiSession *session)
+{
+	double val = 0.0;
+	if(!session)
+		return val;
+	if(chiaki_mutex_lock(&session->live_cfg_mutex) == CHIAKI_ERR_SUCCESS)
+	{
+		val = session->live_packet_loss_max;
+		chiaki_mutex_unlock(&session->live_cfg_mutex);
+	}
+	return val;
+}
+
+CHIAKI_EXPORT void chiaki_session_set_low_latency_audio(ChiakiSession *session, bool enabled)
+{
+	if(!session)
+		return;
+	if(chiaki_mutex_lock(&session->live_cfg_mutex) == CHIAKI_ERR_SUCCESS)
+	{
+		session->live_low_latency_audio = enabled;
+		chiaki_mutex_unlock(&session->live_cfg_mutex);
+	}
+}
+
+CHIAKI_EXPORT bool chiaki_session_get_low_latency_audio(ChiakiSession *session)
+{
+	bool val = false;
+	if(!session)
+		return val;
+	if(chiaki_mutex_lock(&session->live_cfg_mutex) == CHIAKI_ERR_SUCCESS)
+	{
+		val = session->live_low_latency_audio;
+		chiaki_mutex_unlock(&session->live_cfg_mutex);
+	}
+	return val;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_set_controller_state(ChiakiSession *session, ChiakiControllerState *state)

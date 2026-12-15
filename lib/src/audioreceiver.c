@@ -187,7 +187,10 @@ static void chiaki_audio_receiver_frame(ChiakiAudioReceiver *audio_receiver, Chi
 			buf_size = 0;
 		}
 
-		if(!audio_receiver->playback_started && audio_receiver->jitter_buffer_count >= CHIAKI_AUDIO_JITTER_PREFILL)
+		bool low_latency = chiaki_session_get_low_latency_audio(audio_receiver->session);
+		size_t prefill = low_latency ? 1 : CHIAKI_AUDIO_JITTER_PREFILL;
+
+		if(!audio_receiver->playback_started && audio_receiver->jitter_buffer_count >= prefill)
 		{
 			int oldest = chiaki_audio_receiver_find_oldest_audio_slot(audio_receiver);
 			if(oldest >= 0)
@@ -224,7 +227,11 @@ static void chiaki_audio_receiver_frame(ChiakiAudioReceiver *audio_receiver, Chi
 				bool can_conceal_loss = false;
 				if(newer_audio_buffered && newest >= 0)
 				{
-					if(audio_receiver->jitter_buffer_count >= CHIAKI_AUDIO_JITTER_PREFILL)
+					if(low_latency)
+					{
+						can_conceal_loss = true;
+					}
+					else if(audio_receiver->jitter_buffer_count >= CHIAKI_AUDIO_JITTER_PREFILL)
 					{
 						ChiakiSeqNum16 required_lookahead = audio_receiver->next_frame_index + CHIAKI_AUDIO_JITTER_PREFILL;
 						can_conceal_loss = chiaki_seq_num_16_gt(audio_receiver->jitter_buffer[newest].frame_index, required_lookahead - 1);

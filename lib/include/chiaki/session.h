@@ -89,6 +89,7 @@ typedef struct chiaki_connect_info_t
 	uint8_t psn_account_id[CHIAKI_PSN_ACCOUNT_ID_SIZE];
 	double packet_loss_max;
 	bool enable_idr_on_fec_failure;
+	bool low_latency_audio;
 } ChiakiConnectInfo;
 
 
@@ -256,6 +257,9 @@ typedef struct chiaki_session_t
 
 	ChiakiCond state_cond;
 	ChiakiMutex state_mutex;
+	ChiakiMutex live_cfg_mutex;
+	double live_packet_loss_max;
+	bool live_low_latency_audio;
 	ChiakiStopPipe stop_pipe;
 	bool auto_regist;
 	bool should_stop;
@@ -289,6 +293,10 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_join(ChiakiSession *session);
 CHIAKI_EXPORT void chiaki_session_send_event(ChiakiSession *session, ChiakiEvent *event);
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_request_idr(ChiakiSession *session);
+CHIAKI_EXPORT void chiaki_session_set_packet_loss_max(ChiakiSession *session, double packet_loss_max);
+CHIAKI_EXPORT double chiaki_session_get_packet_loss_max(ChiakiSession *session);
+CHIAKI_EXPORT void chiaki_session_set_low_latency_audio(ChiakiSession *session, bool enabled);
+CHIAKI_EXPORT bool chiaki_session_get_low_latency_audio(ChiakiSession *session);
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_set_controller_state(ChiakiSession *session, ChiakiControllerState *state);
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_set_login_pin(ChiakiSession *session, const uint8_t *pin, size_t pin_size);
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_set_stream_connection_switch_received(ChiakiSession *session);

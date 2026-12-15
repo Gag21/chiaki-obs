@@ -7,7 +7,8 @@ Instead of capturing a separate Remote Play window (which adds desktop composito
 ## Highlights
 - **Direct PS5 / PS4 capture source** (`PlayStation Remote Play (chiaki-obs)`) with built-in LAN discovery, 8-digit PIN pairing, and one-click **Import Settings from chiaki-ng** on Windows.
 - **Bit-exact compatible decoder probing** (`CUDA / NVDEC`, `Vulkan Video`, `D3D11VA`, `D3D12VA`, `DXVA2`, plus multi-threaded `Software (CPU YUV)`).
-- **Quality-lock controls** to disable dynamic bitrate and startup resolution auto-downgrade.
+- **Quality-lock & live updates**: Disable dynamic bitrate and startup resolution auto-downgrade; decoder, thread, bitrate-lock, raw-dump, and low-latency audio settings apply live without dropping your Remote Play session.
+- **Auto-reconnect & lowest-latency audio mode**: Optional automatic reconnect on drops/errors with configurable cooldown, plus a lowest-latency audio mode (1-frame jitter prefill + unbuffered/decoupled OBS sync, allowing A/V desync).
 - **Hover (`?`) help tooltips** on every setting in OBS Source Properties and optional DualSense mode + raw Annex-B dump.
 
 ---

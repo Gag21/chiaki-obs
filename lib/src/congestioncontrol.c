@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <chiaki/congestioncontrol.h>
+#include <chiaki/session.h>
 
 #define CONGESTION_CONTROL_INTERVAL_MS 200
 
@@ -24,12 +25,15 @@ static void *congestion_control_thread_func(void *user)
 		chiaki_packet_stats_get(control->stats, true, &received, &lost);
 		ChiakiTakionCongestionPacket packet = { 0 };
 		uint64_t total = received + lost;
+		double packet_loss_max = control->session
+			? chiaki_session_get_packet_loss_max(control->session)
+			: control->packet_loss_max;
 		control->packet_loss = total > 0 ? (double)lost / total : 0;
-		if(control->packet_loss > control->packet_loss_max)
+		if(control->packet_loss > packet_loss_max)
 		{
 			CHIAKI_LOGD(control->takion->log, "Clamping reported packet loss: measured=%.1f%% reported_max=%.1f%%",
-				control->packet_loss * 100.0, control->packet_loss_max * 100.0);
-			lost = total * control->packet_loss_max;
+				control->packet_loss * 100.0, packet_loss_max * 100.0);
+			lost = total * packet_loss_max;
 			received = total - lost;
 		}
 		packet.received = (uint16_t)received;
@@ -43,10 +47,11 @@ static void *congestion_control_thread_func(void *user)
 	return NULL;
 }
 
-CHIAKI_EXPORT ChiakiErrorCode chiaki_congestion_control_start(ChiakiCongestionControl *control, ChiakiTakion *takion, ChiakiPacketStats *stats, double packet_loss_max)
+CHIAKI_EXPORT ChiakiErrorCode chiaki_congestion_control_start(ChiakiCongestionControl *control, ChiakiTakion *takion, ChiakiPacketStats *stats, ChiakiSession *session, double packet_loss_max)
 {
 	control->takion = takion;
 	control->stats = stats;
+	control->session = session;
 	control->packet_loss_max = packet_loss_max;
 	control->packet_loss = 0;
 

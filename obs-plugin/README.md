@@ -6,7 +6,8 @@
 - **No Window/Display Capture overhead**: Eliminates desktop compositor frame-pacing jitter, DPI scaling, and RGB→YUV→RGB re-conversion.
 - **Lossless stream capture**: Passes decoded `I420` / `NV12` / `P010` (10-bit HDR) / `I010` video frames and 16-bit PCM audio directly into OBS's pipeline.
 - **Bit-exact hardware & multi-threaded CPU decoding**: Dynamically probes and shows only compatible FFmpeg decoders (`cuda`, `vulkan`, `d3d11va`, `d3d12va`, `dxva2`, plus multi-threaded `Software (CPU YUV)`) with 10-bit HDR (`BT.2020 PQ`/`HLG` `P010`/`I010`) metadata preserved.
-- **Quality Lock / Anti-Downgrade Controls**: Dedicated options to disable dynamic bitrate downgrade, configure max reported packet loss tolerance (`%`), and disable startup resolution auto-downgrade.
+- **Quality Lock & Live Settings Updates**: Dedicated options to disable dynamic bitrate downgrade, configure max reported packet loss tolerance (`%`), and disable startup resolution auto-downgrade — non-session settings and decoder switches apply live without disconnecting your PS5/PS4.
+- **Auto-Reconnect & Lowest-Latency Audio Mode**: Configurable automatic reconnect after unexpected drops/errors, plus an optional lowest-latency audio mode (1-frame jitter buffer + unbuffered/decoupled OBS sync, allowing A/V desync for minimal delay).
 - **One-click Windows `chiaki-ng` Import & DualSense Mode**: Imports pairing keys, codec, resolution, FPS, bitrate, and discovers console IP from an existing `chiaki-ng` installation; supports DualSense mode toggle and hover (`?`) tooltips on all settings.
 - **Optional raw bitstream dump**: Simultaneously saves the raw H.265/HEVC or H.264 Annex-B video stream from the PS5 to disk without re-encoding.
 - **Built-in Discovery & Pairing**: Discover your PS5/PS4 on the LAN and register it with an 8-digit Remote Play PIN directly inside OBS Source Properties.
