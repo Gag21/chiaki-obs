@@ -330,10 +330,8 @@ static bool decode_key_field(const char *str, uint8_t *out, size_t out_len)
 	return false;
 }
 
-static void stop_stream(chiaki_obs_source_t *ctx)
+static void stop_stream_locked(chiaki_obs_source_t *ctx)
 {
-	chiaki_mutex_lock(&ctx->state_mutex);
-
 	if (ctx->session_initialized) {
 		chiaki_session_stop(&ctx->session);
 		chiaki_session_join(&ctx->session);
@@ -368,7 +366,12 @@ static void stop_stream(chiaki_obs_source_t *ctx)
 	ctx->video_start_ns = 0;
 	ctx->audio_start_ns = 0;
 	ctx->audio_samples_total = 0;
+}
 
+static void stop_stream(chiaki_obs_source_t *ctx)
+{
+	chiaki_mutex_lock(&ctx->state_mutex);
+	stop_stream_locked(ctx);
 	chiaki_mutex_unlock(&ctx->state_mutex);
 }
 
@@ -390,15 +393,12 @@ static const char *normalize_hw_decoder(const char *val)
 	return val;
 }
 
-static bool start_stream(chiaki_obs_source_t *ctx)
+static bool start_stream_locked(chiaki_obs_source_t *ctx)
 {
-	stop_stream(ctx);
-
-	chiaki_mutex_lock(&ctx->state_mutex);
+	stop_stream_locked(ctx);
 
 	if (!ctx->host || !ctx->host[0]) {
 		blog(LOG_WARNING, "[obs-chiaki-ng] Host IP is empty, cannot connect.");
-		chiaki_mutex_unlock(&ctx->state_mutex);
 		return false;
 	}
 
@@ -424,7 +424,6 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 			      sizeof(info.regist_key))) {
 		blog(LOG_WARNING,
 		     "[obs-chiaki-ng] Registration key missing or invalid (expected 16-byte ASCII or Base64).");
-		chiaki_mutex_unlock(&ctx->state_mutex);
 		return false;
 	}
 
@@ -466,7 +465,6 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 	if (err != CHIAKI_ERR_SUCCESS) {
 		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to init FFmpeg decoder: %s",
 		     chiaki_error_string(err));
-		chiaki_mutex_unlock(&ctx->state_mutex);
 		return false;
 	}
 	ctx->video_decoder_initialized = true;
@@ -491,8 +489,7 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 	if (err != CHIAKI_ERR_SUCCESS) {
 		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to init Chiaki session: %s",
 		     chiaki_error_string(err));
-		chiaki_mutex_unlock(&ctx->state_mutex);
-		stop_stream(ctx);
+		stop_stream_locked(ctx);
 		return false;
 	}
 	ctx->session_initialized = true;
@@ -508,14 +505,20 @@ static bool start_stream(chiaki_obs_source_t *ctx)
 	if (err != CHIAKI_ERR_SUCCESS) {
 		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to start Chiaki session: %s",
 		     chiaki_error_string(err));
-		chiaki_mutex_unlock(&ctx->state_mutex);
-		stop_stream(ctx);
+		stop_stream_locked(ctx);
 		return false;
 	}
 
 	ctx->running = true;
-	chiaki_mutex_unlock(&ctx->state_mutex);
 	return true;
+}
+
+static bool start_stream(chiaki_obs_source_t *ctx)
+{
+	chiaki_mutex_lock(&ctx->state_mutex);
+	bool ok = start_stream_locked(ctx);
+	chiaki_mutex_unlock(&ctx->state_mutex);
+	return ok;
 }
 
 static void read_settings(chiaki_obs_source_t *ctx, obs_data_t *settings)
@@ -589,10 +592,12 @@ static void chiaki_obs_destroy(void *data)
 static void chiaki_obs_update(void *data, obs_data_t *settings)
 {
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+	chiaki_mutex_lock(&ctx->state_mutex);
 	bool was_running = ctx->running;
 	read_settings(ctx, settings);
 	if (was_running)
-		start_stream(ctx);
+		start_stream_locked(ctx);
+	chiaki_mutex_unlock(&ctx->state_mutex);
 }
 
 static void chiaki_obs_get_defaults(obs_data_t *defaults)
@@ -930,10 +935,12 @@ static bool btn_connect_cb(obs_properties_t *props, obs_property_t *property, vo
 	UNUSED_PARAMETER(props);
 	UNUSED_PARAMETER(property);
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+	chiaki_mutex_lock(&ctx->state_mutex);
 	obs_data_t *settings = obs_source_get_settings(ctx->source);
 	read_settings(ctx, settings);
 	obs_data_release(settings);
-	start_stream(ctx);
+	start_stream_locked(ctx);
+	chiaki_mutex_unlock(&ctx->state_mutex);
 	return false;
 }
 
