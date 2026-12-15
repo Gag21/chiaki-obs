@@ -55,6 +55,13 @@ struct chiaki_ffmpeg_decoder_t
 CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *decoder, ChiakiLog *log,
 		ChiakiCodec codec, unsigned int max_fps, const char *hw_decoder_name, AVBufferRef *hw_device_ctx,
 		ChiakiFfmpegFrameAvailable frame_available_cb, void *frame_available_cb_user);
+/**
+ * Initialize decoder with explicit FFmpeg software thread count (0 = auto all CPU cores,
+ * 1 = single-threaded lowest latency). Ignored when hw_decoder_name is non-NULL.
+ */
+CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init_threads(ChiakiFfmpegDecoder *decoder, ChiakiLog *log,
+		ChiakiCodec codec, unsigned int max_fps, const char *hw_decoder_name, AVBufferRef *hw_device_ctx,
+		int thread_count, ChiakiFfmpegFrameAvailable frame_available_cb, void *frame_available_cb_user);
 CHIAKI_EXPORT void chiaki_ffmpeg_decoder_fini(ChiakiFfmpegDecoder *decoder);
 CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
 CHIAKI_EXPORT ChiakiFfmpegFrame chiaki_ffmpeg_decoder_pull_frame(ChiakiFfmpegDecoder *decoder, int32_t *frames_lost);

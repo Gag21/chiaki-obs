@@ -29,6 +29,14 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 		ChiakiCodec codec, unsigned int max_fps, const char *hw_decoder_name, AVBufferRef *hw_device_ctx,
 		ChiakiFfmpegFrameAvailable frame_available_cb, void *frame_available_cb_user)
 {
+	return chiaki_ffmpeg_decoder_init_threads(decoder, log, codec, max_fps, hw_decoder_name,
+			hw_device_ctx, 1, frame_available_cb, frame_available_cb_user);
+}
+
+CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init_threads(ChiakiFfmpegDecoder *decoder, ChiakiLog *log,
+		ChiakiCodec codec, unsigned int max_fps, const char *hw_decoder_name, AVBufferRef *hw_device_ctx,
+		int thread_count, ChiakiFfmpegFrameAvailable frame_available_cb, void *frame_available_cb_user)
+{
 	ChiakiErrorCode err = chiaki_mutex_init(&decoder->mutex, false);
 	if(err != CHIAKI_ERR_SUCCESS)
 		return err;
@@ -101,6 +109,10 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 		decoder->codec_context->hw_device_ctx = av_buffer_ref(decoder->hw_device_ctx);
 		CHIAKI_LOGI(log, "Using hardware decoder \"%s\" with pix_fmt=%s", hw_decoder_name, av_get_pix_fmt_name(decoder->hw_pix_fmt));
 	}
+	else if(thread_count >= 0)
+	{
+		decoder->codec_context->thread_count = thread_count;
+	}
 
 	decoder->codec_context->framerate = decoder->synthetic_framerate;
 	decoder->codec_context->pkt_timebase = decoder->synthetic_time_base;
@@ -110,6 +122,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 	{
 		CHIAKI_LOGE(log, "Failed to open codec context");
 		goto error_codec_context;
+	}
+	if(!hw_decoder_name)
+	{
+		CHIAKI_LOGI(log, "Using software CPU decoder (threads=%d, thread_type=%d)",
+				decoder->codec_context->thread_count, decoder->codec_context->active_thread_type);
 	}
 	chiaki_mutex_unlock(&decoder->mutex);
 	return CHIAKI_ERR_SUCCESS;

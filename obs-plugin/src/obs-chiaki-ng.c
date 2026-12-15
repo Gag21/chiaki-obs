@@ -41,6 +41,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-chiaki-ng", "en-US")
 #define S_CODEC "codec"
 #define S_BITRATE "bitrate"
 #define S_HW_DECODER "hw_decoder"
+#define S_CPU_THREADS "cpu_threads"
 #define S_WAKE_ON_CONNECT "wake_on_connect"
 #define S_AUTO_CONNECT "auto_connect"
 #define S_ENABLE_DUALSENSE "enable_dualsense"
@@ -71,6 +72,7 @@ typedef struct chiaki_obs_source {
 	uint32_t audio_rate;
 
 	uint64_t video_start_ns;
+	uint64_t last_video_ts_ns;
 	uint64_t audio_start_ns;
 	uint64_t audio_samples_total;
 
@@ -89,6 +91,7 @@ typedef struct chiaki_obs_source {
 	int codec;
 	int bitrate_kbps;
 	char *hw_decoder;
+	int cpu_threads;
 	bool wake_on_connect;
 	bool auto_connect;
 	bool enable_dualsense;
@@ -210,10 +213,13 @@ static void on_video_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
 	uint64_t now_ns = os_gettime_ns();
 	if (ctx->video_start_ns == 0)
 		ctx->video_start_ns = now_ns;
-	if (cframe.pts > 0.0)
-		obs_frame.timestamp = ctx->video_start_ns + (uint64_t)(cframe.pts * 1000000000.0);
-	else
-		obs_frame.timestamp = now_ns;
+	uint64_t ts = (cframe.pts > 0.0)
+			      ? (ctx->video_start_ns + (uint64_t)(cframe.pts * 1000000000.0))
+			      : ctx->video_start_ns;
+	if (ts <= ctx->last_video_ts_ns)
+		ts = ctx->last_video_ts_ns + 1;
+	ctx->last_video_ts_ns = ts;
+	obs_frame.timestamp = ts;
 
 	enum video_colorspace cs = VIDEO_CS_709;
 	enum video_trc trc = VIDEO_TRC_DEFAULT;
@@ -364,6 +370,7 @@ static void stop_stream_locked(chiaki_obs_source_t *ctx)
 	ctx->running = false;
 	ctx->connected = false;
 	ctx->video_start_ns = 0;
+	ctx->last_video_ts_ns = 0;
 	ctx->audio_start_ns = 0;
 	ctx->audio_samples_total = 0;
 }
@@ -378,6 +385,7 @@ static void stop_stream(chiaki_obs_source_t *ctx)
 static const char *normalize_hw_decoder(const char *val)
 {
 	if (!val || !val[0] || strcmp(val, "none") == 0 ||
+	    strcmp(val, "Software (CPU YUV)") == 0 ||
 	    strcmp(val, "Software (Lossless CPU YUV)") == 0)
 		return NULL;
 	if (strcmp(val, "D3D11VA (Windows)") == 0)
@@ -451,16 +459,18 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 
 	const char *hw_name = normalize_hw_decoder(ctx->hw_decoder);
 
-	ChiakiErrorCode err = chiaki_ffmpeg_decoder_init(
+	ChiakiErrorCode err = chiaki_ffmpeg_decoder_init_threads(
 		&ctx->video_decoder, &ctx->log, info.video_profile.codec,
-		info.video_profile.max_fps, hw_name, NULL, on_video_frame_available, ctx);
+		info.video_profile.max_fps, hw_name, NULL, hw_name ? 1 : ctx->cpu_threads,
+		on_video_frame_available, ctx);
 	if (err != CHIAKI_ERR_SUCCESS && hw_name != NULL) {
 		blog(LOG_WARNING,
 		     "[obs-chiaki-ng] Hardware decoder '%s' unavailable, falling back to software decoder.",
 		     hw_name);
-		err = chiaki_ffmpeg_decoder_init(
+		err = chiaki_ffmpeg_decoder_init_threads(
 			&ctx->video_decoder, &ctx->log, info.video_profile.codec,
-			info.video_profile.max_fps, NULL, NULL, on_video_frame_available, ctx);
+			info.video_profile.max_fps, NULL, NULL, ctx->cpu_threads,
+			on_video_frame_available, ctx);
 	}
 	if (err != CHIAKI_ERR_SUCCESS) {
 		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to init FFmpeg decoder: %s",
@@ -540,6 +550,7 @@ static void read_settings(chiaki_obs_source_t *ctx, obs_data_t *settings)
 	ctx->codec = (int)obs_data_get_int(settings, S_CODEC);
 	ctx->bitrate_kbps = (int)obs_data_get_int(settings, S_BITRATE);
 	ctx->hw_decoder = bstrdup(obs_data_get_string(settings, S_HW_DECODER));
+	ctx->cpu_threads = (int)obs_data_get_int(settings, S_CPU_THREADS);
 	ctx->wake_on_connect = obs_data_get_bool(settings, S_WAKE_ON_CONNECT);
 	ctx->auto_connect = obs_data_get_bool(settings, S_AUTO_CONNECT);
 	ctx->enable_dualsense = obs_data_get_bool(settings, S_ENABLE_DUALSENSE);
@@ -608,6 +619,7 @@ static void chiaki_obs_get_defaults(obs_data_t *defaults)
 	obs_data_set_default_int(defaults, S_CODEC, CHIAKI_CODEC_H265);
 	obs_data_set_default_int(defaults, S_BITRATE, 30000);
 	obs_data_set_default_string(defaults, S_HW_DECODER, "none");
+	obs_data_set_default_int(defaults, S_CPU_THREADS, 0);
 	obs_data_set_default_bool(defaults, S_WAKE_ON_CONNECT, false);
 	obs_data_set_default_bool(defaults, S_AUTO_CONNECT, true);
 	obs_data_set_default_bool(defaults, S_ENABLE_DUALSENSE, false);
@@ -984,7 +996,7 @@ static const char *hw_device_display_name(enum AVHWDeviceType type)
 static void populate_compatible_hw_decoders(obs_property_t *hw_prop, ChiakiCodec chiaki_codec)
 {
 	obs_property_list_clear(hw_prop);
-	obs_property_list_add_string(hw_prop, "Software (Lossless CPU YUV)", "none");
+	obs_property_list_add_string(hw_prop, "Software (CPU YUV)", "none");
 
 	enum AVCodecID cid =
 		(chiaki_codec == CHIAKI_CODEC_H264) ? AV_CODEC_ID_H264 : AV_CODEC_ID_H265;
@@ -1056,6 +1068,18 @@ static bool on_disable_bitrate_downgrade_changed(obs_properties_t *props,
 	return true;
 }
 
+static bool on_hw_decoder_changed(obs_properties_t *props, obs_property_t *property,
+				  obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	obs_property_t *cpu_threads = obs_properties_get(props, S_CPU_THREADS);
+	if (cpu_threads) {
+		const char *hw = obs_data_get_string(settings, S_HW_DECODER);
+		obs_property_set_enabled(cpu_threads, normalize_hw_decoder(hw) == NULL);
+	}
+	return true;
+}
+
 static obs_properties_t *chiaki_obs_get_properties(void *data)
 {
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
@@ -1108,6 +1132,18 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 		OBS_COMBO_FORMAT_STRING);
 	ChiakiCodec active_codec = ctx ? (ChiakiCodec)ctx->codec : CHIAKI_CODEC_H265;
 	populate_compatible_hw_decoders(hw, active_codec);
+	obs_property_set_modified_callback(hw, on_hw_decoder_changed);
+
+	obs_property_t *cpu_threads = obs_properties_add_list(
+		props, S_CPU_THREADS, obs_module_text("CpuThreads"), OBS_COMBO_TYPE_LIST,
+		OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(cpu_threads, "Auto (All CPU Cores — Recommended)", 0);
+	obs_property_list_add_int(cpu_threads, "1 Thread (Lowest Latency)", 1);
+	obs_property_list_add_int(cpu_threads, "2 Threads", 2);
+	obs_property_list_add_int(cpu_threads, "4 Threads", 4);
+	obs_property_list_add_int(cpu_threads, "8 Threads", 8);
+	if (ctx && normalize_hw_decoder(ctx->hw_decoder) != NULL)
+		obs_property_set_enabled(cpu_threads, false);
 
 	obs_properties_add_bool(props, S_WAKE_ON_CONNECT, obs_module_text("WakeOnConnect"));
 	obs_properties_add_bool(props, S_AUTO_CONNECT, obs_module_text("AutoConnect"));
