@@ -1,4 +1,4 @@
-name: Build obs-chiaki-ng OBS Plugin
+name: Build chiaki-obs OBS Plugin
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-linux:
-    name: Build obs-chiaki-ng (Linux x86_64)
+    name: Build chiaki-obs (Linux x86_64)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -38,16 +38,16 @@ jobs:
             -DCHIAKI_USE_SYSTEM_CURL=OFF
 
       - name: Build
-        run: cmake --build build --target obs-chiaki-ng
+        run: cmake --build build --target chiaki-obs
 
       - name: Package
         run: |
-          mkdir -p pkg/obs-chiaki-ng/bin/64bit pkg/obs-chiaki-ng/data
-          cp build/obs-plugin/obs-chiaki-ng.so pkg/obs-chiaki-ng/bin/64bit/
-          cp -r obs-plugin/data/. pkg/obs-chiaki-ng/data/
-          tar -czf obs-chiaki-ng-linux-x86_64.tar.gz -C pkg .
+          mkdir -p pkg/chiaki-obs/bin/64bit pkg/chiaki-obs/data
+          cp build/obs-plugin/chiaki-obs.so pkg/chiaki-obs/bin/64bit/
+          cp -r obs-plugin/data/. pkg/chiaki-obs/data/
+          tar -czf chiaki-obs-linux-x86_64.tar.gz -C pkg .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: obs-chiaki-ng-linux-x86_64
-          path: obs-chiaki-ng-linux-x86_64.tar.gz
+          name: chiaki-obs-linux-x86_64
+          path: chiaki-obs-linux-x86_64.tar.gz

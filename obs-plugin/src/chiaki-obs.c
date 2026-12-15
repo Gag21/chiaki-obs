@@ -29,7 +29,7 @@
 #include <string.h>
 
 OBS_DECLARE_MODULE()
-OBS_MODULE_USE_DEFAULT_LOCALE("obs-chiaki-ng", "en-US")
+OBS_MODULE_USE_DEFAULT_LOCALE("chiaki-obs", "en-US")
 
 #define S_HOST "host"
 #define S_IS_PS5 "is_ps5"
@@ -122,7 +122,7 @@ static void chiaki_obs_log_cb(ChiakiLogLevel level, const char *msg, void *user)
 		obs_level = LOG_DEBUG;
 		break;
 	}
-	blog(obs_level, "[obs-chiaki-ng] %s", msg);
+	blog(obs_level, "[chiaki-obs] %s", msg);
 }
 
 static enum video_format av_pix_fmt_to_obs(enum AVPixelFormat pix_fmt)
@@ -195,7 +195,7 @@ static void on_video_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
 
 	enum video_format obs_fmt = av_pix_fmt_to_obs((enum AVPixelFormat)src->format);
 	if (obs_fmt == VIDEO_FORMAT_NONE) {
-		blog(LOG_WARNING, "[obs-chiaki-ng] Unsupported AVPixelFormat: %d", src->format);
+		blog(LOG_WARNING, "[chiaki-obs] Unsupported AVPixelFormat: %d", src->format);
 		av_frame_free(&cframe.frame);
 		return;
 	}
@@ -271,7 +271,7 @@ static void on_audio_settings(uint32_t channels, uint32_t rate, void *user)
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
 	ctx->audio_channels = channels;
 	ctx->audio_rate = rate;
-	blog(LOG_INFO, "[obs-chiaki-ng] Audio stream: %u Hz, %u channels", rate, channels);
+	blog(LOG_INFO, "[chiaki-obs] Audio stream: %u Hz, %u channels", rate, channels);
 }
 
 static void on_audio_frame(int16_t *buf, size_t samples_count, void *user)
@@ -302,11 +302,11 @@ static void on_session_event(ChiakiEvent *event, void *user)
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
 	switch (event->type) {
 	case CHIAKI_EVENT_CONNECTED:
-		blog(LOG_INFO, "[obs-chiaki-ng] Connected to console!");
+		blog(LOG_INFO, "[chiaki-obs] Connected to console!");
 		atomic_store(&ctx->connected, true);
 		break;
 	case CHIAKI_EVENT_QUIT:
-		blog(LOG_INFO, "[obs-chiaki-ng] Session quit: %s (%s)",
+		blog(LOG_INFO, "[chiaki-obs] Session quit: %s (%s)",
 		     chiaki_quit_reason_string(event->quit.reason),
 		     event->quit.reason_str ? event->quit.reason_str : "");
 		atomic_store(&ctx->connected, false);
@@ -314,7 +314,7 @@ static void on_session_event(ChiakiEvent *event, void *user)
 		obs_source_output_video(ctx->source, NULL);
 		break;
 	case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
-		blog(LOG_WARNING, "[obs-chiaki-ng] Console requested login PIN");
+		blog(LOG_WARNING, "[chiaki-obs] Console requested login PIN");
 		break;
 	default:
 		break;
@@ -410,7 +410,7 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 	stop_stream_locked(ctx);
 
 	if (!ctx->host || !ctx->host[0]) {
-		blog(LOG_WARNING, "[obs-chiaki-ng] Host IP is empty, cannot connect.");
+		blog(LOG_WARNING, "[chiaki-obs] Host IP is empty, cannot connect.");
 		return false;
 	}
 
@@ -435,7 +435,7 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 	if (!decode_key_field(ctx->regist_key_str, (uint8_t *)info.regist_key,
 			      sizeof(info.regist_key))) {
 		blog(LOG_WARNING,
-		     "[obs-chiaki-ng] Registration key missing or invalid (expected 16-byte ASCII or Base64).");
+		     "[chiaki-obs] Registration key missing or invalid (expected 16-byte ASCII or Base64).");
 		return false;
 	}
 
@@ -472,7 +472,7 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 		on_video_frame_available, ctx);
 	if (err != CHIAKI_ERR_SUCCESS && hw_name != NULL) {
 		blog(LOG_WARNING,
-		     "[obs-chiaki-ng] Hardware decoder '%s' unavailable, falling back to software decoder.",
+		     "[chiaki-obs] Hardware decoder '%s' unavailable, falling back to software decoder.",
 		     hw_name);
 		err = chiaki_ffmpeg_decoder_init_threads(
 			&ctx->video_decoder, &ctx->log, info.video_profile.codec,
@@ -480,7 +480,7 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 			on_video_frame_available, ctx);
 	}
 	if (err != CHIAKI_ERR_SUCCESS) {
-		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to init FFmpeg decoder: %s",
+		blog(LOG_ERROR, "[chiaki-obs] Failed to init FFmpeg decoder: %s",
 		     chiaki_error_string(err));
 		return false;
 	}
@@ -494,17 +494,17 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 		chiaki_mutex_lock(&ctx->dump_mutex);
 		ctx->dump_file = os_fopen(ctx->dump_raw_path, "wb");
 		if (!ctx->dump_file)
-			blog(LOG_WARNING, "[obs-chiaki-ng] Failed to open raw bitstream path: %s",
+			blog(LOG_WARNING, "[chiaki-obs] Failed to open raw bitstream path: %s",
 			     ctx->dump_raw_path);
 		else
-			blog(LOG_INFO, "[obs-chiaki-ng] Recording raw bitstream to: %s",
+			blog(LOG_INFO, "[chiaki-obs] Recording raw bitstream to: %s",
 			     ctx->dump_raw_path);
 		chiaki_mutex_unlock(&ctx->dump_mutex);
 	}
 
 	err = chiaki_session_init(&ctx->session, &info, &ctx->log);
 	if (err != CHIAKI_ERR_SUCCESS) {
-		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to init Chiaki session: %s",
+		blog(LOG_ERROR, "[chiaki-obs] Failed to init Chiaki session: %s",
 		     chiaki_error_string(err));
 		stop_stream_locked(ctx);
 		return false;
@@ -520,7 +520,7 @@ static bool start_stream_locked(chiaki_obs_source_t *ctx)
 
 	err = chiaki_session_start(&ctx->session);
 	if (err != CHIAKI_ERR_SUCCESS) {
-		blog(LOG_ERROR, "[obs-chiaki-ng] Failed to start Chiaki session: %s",
+		blog(LOG_ERROR, "[chiaki-obs] Failed to start Chiaki session: %s",
 		     chiaki_error_string(err));
 		stop_stream_locked(ctx);
 		return false;
@@ -648,7 +648,7 @@ static void on_discover_host(ChiakiDiscoveryHost *host, void *user)
 	discover_ctx_t *dctx = (discover_ctx_t *)user;
 	if (!host || !host->host_addr)
 		return;
-	blog(LOG_INFO, "[obs-chiaki-ng] Discovered %s (%s) at %s",
+	blog(LOG_INFO, "[chiaki-obs] Discovered %s (%s) at %s",
 	     host->host_name ? host->host_name : "PlayStation",
 	     chiaki_discovery_host_is_ps5(host) ? "PS5" : "PS4", host->host_addr);
 	chiaki_mutex_lock(&dctx->mutex);
@@ -749,7 +749,7 @@ static bool btn_register_cb(obs_properties_t *props, obs_property_t *property, v
 	bool is_ps5 = obs_data_get_bool(settings, S_IS_PS5);
 
 	if (!host || !host[0] || pin == 0) {
-		blog(LOG_WARNING, "[obs-chiaki-ng] Host and 8-digit PIN are required to register.");
+		blog(LOG_WARNING, "[chiaki-obs] Host and 8-digit PIN are required to register.");
 		obs_data_release(settings);
 		return false;
 	}
@@ -789,11 +789,11 @@ static bool btn_register_cb(obs_properties_t *props, obs_property_t *property, v
 				     sizeof(morning_b64));
 		obs_data_set_string(settings, S_REGIST_KEY, key_b64);
 		obs_data_set_string(settings, S_MORNING_KEY, morning_b64);
-		blog(LOG_INFO, "[obs-chiaki-ng] Registered console '%s' successfully!",
+		blog(LOG_INFO, "[chiaki-obs] Registered console '%s' successfully!",
 		     rctx.host.server_nickname);
 		updated = true;
 	} else {
-		blog(LOG_ERROR, "[obs-chiaki-ng] Console registration failed.");
+		blog(LOG_ERROR, "[chiaki-obs] Console registration failed.");
 	}
 
 	chiaki_cond_fini(&rctx.cond);
@@ -886,7 +886,7 @@ static bool btn_import_chiaki_cb(obs_properties_t *props, obs_property_t *proper
 		RegCloseKey(hHostKey);
 	} else {
 		blog(LOG_WARNING,
-		     "[obs-chiaki-ng] No registered_hosts found in HKCU\\Software\\Chiaki\\Chiaki");
+		     "[chiaki-obs] No registered_hosts found in HKCU\\Software\\Chiaki\\Chiaki");
 	}
 
 	HKEY hSettingsKey = NULL;
@@ -979,7 +979,7 @@ static bool btn_import_chiaki_cb(obs_properties_t *props, obs_property_t *proper
 	}
 
 	if (updated)
-		blog(LOG_INFO, "[obs-chiaki-ng] Imported settings from chiaki-ng registry!");
+		blog(LOG_INFO, "[chiaki-obs] Imported settings from chiaki-ng registry!");
 	return updated;
 }
 #endif
@@ -1009,30 +1009,29 @@ static bool btn_disconnect_cb(obs_properties_t *props, obs_property_t *property,
 
 static const char *hw_device_display_name(enum AVHWDeviceType type)
 {
-	switch (type) {
-	case AV_HWDEVICE_TYPE_CUDA:
-		return "CUDA / NVDEC";
-	case AV_HWDEVICE_TYPE_D3D11VA:
-		return "D3D11VA (Direct3D 11)";
-	case AV_HWDEVICE_TYPE_D3D12VA:
-		return "D3D12VA (Direct3D 12)";
-	case AV_HWDEVICE_TYPE_DXVA2:
-		return "DXVA2 (Direct3D 9)";
-	case AV_HWDEVICE_TYPE_VULKAN:
-		return "Vulkan Video";
-	case AV_HWDEVICE_TYPE_VAAPI:
-		return "VA-API";
-	case AV_HWDEVICE_TYPE_QSV:
-		return "Intel Quick Sync (QSV)";
-	case AV_HWDEVICE_TYPE_VIDEOTOOLBOX:
-		return "VideoToolbox";
-	case AV_HWDEVICE_TYPE_MEDIACODEC:
-		return "MediaCodec";
-	default: {
-		const char *n = av_hwdevice_get_type_name(type);
-		return n ? n : "Unknown";
+	const char *n = av_hwdevice_get_type_name(type);
+	if (!n)
+		return "Unknown";
+
+	static const struct {
+		const char *hw_name;
+		const char *display_name;
+	} hw_names[] = {
+		{"cuda", "CUDA / NVDEC"},
+		{"d3d11va", "D3D11VA (Direct3D 11)"},
+		{"d3d12va", "D3D12VA (Direct3D 12)"},
+		{"dxva2", "DXVA2 (Direct3D 9)"},
+		{"vulkan", "Vulkan Video"},
+		{"vaapi", "VA-API"},
+		{"qsv", "Intel Quick Sync (QSV)"},
+		{"videotoolbox", "VideoToolbox"},
+		{"mediacodec", "MediaCodec"},
+	};
+	for (size_t i = 0; i < sizeof(hw_names) / sizeof(hw_names[0]); i++) {
+		if (strcmp(n, hw_names[i].hw_name) == 0)
+			return hw_names[i].display_name;
 	}
-	}
+	return n;
 }
 
 static void populate_compatible_hw_decoders(obs_property_t *hw_prop, ChiakiCodec chiaki_codec)
@@ -1260,9 +1259,23 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 }
 
 static struct obs_source_info chiaki_obs_source_info = {
-	.id = "chiaki_ng_source",
+	.id = "chiaki_obs_source",
 	.type = OBS_SOURCE_TYPE_INPUT,
 	.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE,
+	.get_name = chiaki_obs_get_name,
+	.create = chiaki_obs_create,
+	.destroy = chiaki_obs_destroy,
+	.update = chiaki_obs_update,
+	.get_defaults = chiaki_obs_get_defaults,
+	.get_properties = chiaki_obs_get_properties,
+};
+
+/* Hidden backwards-compatibility alias for scenes created with v0.1 */
+static struct obs_source_info chiaki_obs_legacy_source_info = {
+	.id = "chiaki_ng_source",
+	.type = OBS_SOURCE_TYPE_INPUT,
+	.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE |
+			OBS_SOURCE_CAP_OBSOLETE,
 	.get_name = chiaki_obs_get_name,
 	.create = chiaki_obs_create,
 	.destroy = chiaki_obs_destroy,
@@ -1275,16 +1288,17 @@ bool obs_module_load(void)
 {
 	ChiakiErrorCode err = chiaki_lib_init();
 	if (err != CHIAKI_ERR_SUCCESS) {
-		blog(LOG_ERROR, "[obs-chiaki-ng] chiaki_lib_init() failed: %s",
+		blog(LOG_ERROR, "[chiaki-obs] chiaki_lib_init() failed: %s",
 		     chiaki_error_string(err));
 		return false;
 	}
 	obs_register_source(&chiaki_obs_source_info);
-	blog(LOG_INFO, "[obs-chiaki-ng] Loaded PlayStation Remote Play direct capture plugin");
+	obs_register_source(&chiaki_obs_legacy_source_info);
+	blog(LOG_INFO, "[chiaki-obs] Loaded PlayStation Remote Play direct capture plugin");
 	return true;
 }
 
 void obs_module_unload(void)
 {
-	blog(LOG_INFO, "[obs-chiaki-ng] Unloaded");
+	blog(LOG_INFO, "[chiaki-obs] Unloaded");
 }
