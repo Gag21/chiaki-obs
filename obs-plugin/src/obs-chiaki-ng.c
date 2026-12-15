@@ -925,10 +925,106 @@ static bool btn_disconnect_cb(obs_properties_t *props, obs_property_t *property,
 	return false;
 }
 
+static const char *hw_device_display_name(enum AVHWDeviceType type)
+{
+	switch (type) {
+	case AV_HWDEVICE_TYPE_CUDA:
+		return "CUDA / NVDEC";
+	case AV_HWDEVICE_TYPE_D3D11VA:
+		return "D3D11VA (Direct3D 11)";
+	case AV_HWDEVICE_TYPE_D3D12VA:
+		return "D3D12VA (Direct3D 12)";
+	case AV_HWDEVICE_TYPE_DXVA2:
+		return "DXVA2 (Direct3D 9)";
+	case AV_HWDEVICE_TYPE_VULKAN:
+		return "Vulkan Video";
+	case AV_HWDEVICE_TYPE_VAAPI:
+		return "VA-API";
+	case AV_HWDEVICE_TYPE_QSV:
+		return "Intel Quick Sync (QSV)";
+	case AV_HWDEVICE_TYPE_VIDEOTOOLBOX:
+		return "VideoToolbox";
+	case AV_HWDEVICE_TYPE_MEDIACODEC:
+		return "MediaCodec";
+	default: {
+		const char *n = av_hwdevice_get_type_name(type);
+		return n ? n : "Unknown";
+	}
+	}
+}
+
+static void populate_compatible_hw_decoders(obs_property_t *hw_prop, ChiakiCodec chiaki_codec)
+{
+	obs_property_list_clear(hw_prop);
+	obs_property_list_add_string(hw_prop, "Software (Lossless CPU YUV)", "none");
+
+	enum AVCodecID cid =
+		(chiaki_codec == CHIAKI_CODEC_H264) ? AV_CODEC_ID_H264 : AV_CODEC_ID_H265;
+	const AVCodec *codec = avcodec_find_decoder(cid);
+	if (!codec)
+		return;
+
+	enum AVHWDeviceType type = AV_HWDEVICE_TYPE_NONE;
+	while ((type = av_hwdevice_iterate_types(type)) != AV_HWDEVICE_TYPE_NONE) {
+		const char *type_name = av_hwdevice_get_type_name(type);
+		if (!type_name)
+			continue;
+
+		bool has_cfg = false;
+		for (int i = 0;; i++) {
+			const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
+			if (!cfg)
+				break;
+			if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+			    cfg->device_type == type) {
+				has_cfg = true;
+				break;
+			}
+		}
+		if (!has_cfg)
+			continue;
+
+		AVBufferRef *dev_ctx = NULL;
+		if (av_hwdevice_ctx_create(&dev_ctx, type, NULL, NULL, 0) < 0)
+			continue;
+
+		AVCodecContext *av_ctx = avcodec_alloc_context3(codec);
+		bool ok = false;
+		if (av_ctx) {
+			av_ctx->hw_device_ctx = av_buffer_ref(dev_ctx);
+			if (avcodec_open2(av_ctx, codec, NULL) >= 0)
+				ok = true;
+			avcodec_free_context(&av_ctx);
+		}
+		av_buffer_unref(&dev_ctx);
+
+		if (ok) {
+			obs_property_list_add_string(hw_prop, hw_device_display_name(type),
+						     type_name);
+		}
+	}
+}
+
+static bool on_codec_changed(obs_properties_t *props, obs_property_t *property, obs_data_t *settings)
+{
+	UNUSED_PARAMETER(property);
+	obs_property_t *hw = obs_properties_get(props, S_HW_DECODER);
+	if (!hw)
+		return false;
+	ChiakiCodec codec = (ChiakiCodec)obs_data_get_int(settings, S_CODEC);
+	populate_compatible_hw_decoders(hw, codec);
+	return true;
+}
+
 static obs_properties_t *chiaki_obs_get_properties(void *data)
 {
-	UNUSED_PARAMETER(data);
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
 	obs_properties_t *props = obs_properties_create();
+
+#ifdef _WIN32
+	obs_properties_add_button(props, "import_chiaki_btn",
+				  obs_module_text("ImportChiakiButton"), btn_import_chiaki_cb);
+#endif
 
 	obs_properties_add_text(props, S_HOST, obs_module_text("Host"), OBS_TEXT_DEFAULT);
 	obs_properties_add_button(props, "discover_btn", obs_module_text("DiscoverButton"),
@@ -944,10 +1040,6 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 	obs_properties_add_int(props, S_REGIST_PIN, obs_module_text("RegistPin"), 0, 99999999, 1);
 	obs_properties_add_button(props, "register_btn", obs_module_text("RegisterButton"),
 				  btn_register_cb);
-#ifdef _WIN32
-	obs_properties_add_button(props, "import_chiaki_btn",
-				  obs_module_text("ImportChiakiButton"), btn_import_chiaki_cb);
-#endif
 
 	obs_property_t *res = obs_properties_add_list(
 		props, S_RESOLUTION, obs_module_text("Resolution"), OBS_COMBO_TYPE_LIST,
@@ -967,18 +1059,15 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 	obs_property_list_add_int(codec, "H.265 / HEVC (PS5)", CHIAKI_CODEC_H265);
 	obs_property_list_add_int(codec, "H.265 / HEVC HDR (10-bit)", CHIAKI_CODEC_H265_HDR);
 	obs_property_list_add_int(codec, "H.264 / AVC", CHIAKI_CODEC_H264);
+	obs_property_set_modified_callback(codec, on_codec_changed);
 
 	obs_properties_add_int(props, S_BITRATE, obs_module_text("Bitrate"), 2000, 100000, 1000);
 
 	obs_property_t *hw = obs_properties_add_list(
 		props, S_HW_DECODER, obs_module_text("HwDecoder"), OBS_COMBO_TYPE_LIST,
 		OBS_COMBO_FORMAT_STRING);
-	obs_property_list_add_string(hw, "Software (Lossless CPU YUV)", "none");
-	obs_property_list_add_string(hw, "D3D11VA (Windows)", "d3d11va");
-	obs_property_list_add_string(hw, "DXVA2 (Windows)", "dxva2");
-	obs_property_list_add_string(hw, "CUDA / NVDEC", "cuda");
-	obs_property_list_add_string(hw, "VA-API (Linux)", "vaapi");
-	obs_property_list_add_string(hw, "VideoToolbox (macOS)", "videotoolbox");
+	ChiakiCodec active_codec = ctx ? (ChiakiCodec)ctx->codec : CHIAKI_CODEC_H265;
+	populate_compatible_hw_decoders(hw, active_codec);
 
 	obs_properties_add_bool(props, S_WAKE_ON_CONNECT, obs_module_text("WakeOnConnect"));
 	obs_properties_add_bool(props, S_AUTO_CONNECT, obs_module_text("AutoConnect"));
