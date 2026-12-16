@@ -68,11 +68,15 @@ typedef struct chiaki_obs_source {
 	bool worker_starting;
 	bool restart_requested;
 	bool stop_requested;
+	bool session_stopping;
+	bool session_cfg_dirty;
+	int in_use_retries_remaining;
 	uint64_t restart_due_ns;
 	atomic_bool destroying;
 	atomic_bool want_connected;
 	atomic_bool running;
 	atomic_bool connected;
+	atomic_int last_quit_reason;
 	atomic_ullong last_disconnect_ns;
 	atomic_ullong last_rx_ns;
 
@@ -478,11 +482,18 @@ static void on_session_event(ChiakiEvent *event, void *user)
 		blog(LOG_INFO, "[chiaki-obs] Connected to console!");
 		atomic_store(&ctx->last_rx_ns, (unsigned long long)os_gettime_ns());
 		atomic_store(&ctx->connected, true);
+		chiaki_mutex_lock(&ctx->state_mutex);
+		ctx->in_use_retries_remaining = 0;
+		ctx->session_cfg_dirty = false;
+		ctx->session_stopping = false;
+		chiaki_mutex_unlock(&ctx->state_mutex);
+		atomic_store(&ctx->last_quit_reason, CHIAKI_QUIT_REASON_NONE);
 		break;
 	case CHIAKI_EVENT_QUIT:
 		blog(LOG_INFO, "[chiaki-obs] Session quit: %s (%s)",
 		     chiaki_quit_reason_string(event->quit.reason),
 		     event->quit.reason_str ? event->quit.reason_str : "");
+		atomic_store(&ctx->last_quit_reason, (int)event->quit.reason);
 		atomic_store(&ctx->last_disconnect_ns, (unsigned long long)os_gettime_ns());
 		atomic_store(&ctx->connected, false);
 		atomic_store(&ctx->running, false);
@@ -817,6 +828,8 @@ static bool start_stream_cfg(chiaki_obs_source_t *ctx, const chiaki_connect_cfg_
 {
 	stop_stream_worker(ctx);
 
+	atomic_store(&ctx->last_quit_reason, CHIAKI_QUIT_REASON_NONE);
+
 	if (!cfg->host || !cfg->host[0]) {
 		blog(LOG_WARNING, "[chiaki-obs] Host IP is empty, cannot connect.");
 		return false;
@@ -964,9 +977,11 @@ static void *reconnect_thread_func(void *data)
 		if (ctx->stop_requested) {
 			ctx->stop_requested = false;
 			ctx->restart_requested = false;
+			ctx->session_stopping = true;
 			chiaki_mutex_unlock(&ctx->state_mutex);
 			stop_stream_worker(ctx);
 			chiaki_mutex_lock(&ctx->state_mutex);
+			ctx->session_stopping = false;
 			continue;
 		}
 
@@ -988,6 +1003,7 @@ static void *reconnect_thread_func(void *data)
 				atomic_store(&ctx->last_disconnect_ns,
 					     (unsigned long long)os_gettime_ns());
 				chiaki_mutex_lock(&ctx->state_mutex);
+				ctx->in_use_retries_remaining = 8;
 				ctx->restart_requested = true;
 				ctx->restart_due_ns = 0;
 				continue;
@@ -1007,6 +1023,8 @@ static void *reconnect_thread_func(void *data)
 			}
 			ctx->restart_requested = false;
 			ctx->restart_due_ns = 0;
+			ctx->session_stopping = false;
+			ctx->session_cfg_dirty = false;
 			ctx->worker_starting = true;
 			chiaki_connect_cfg_t cfg = snapshot_cfg_locked(ctx);
 			chiaki_mutex_unlock(&ctx->state_mutex);
@@ -1025,12 +1043,21 @@ static void *reconnect_thread_func(void *data)
 			continue;
 		}
 
-		if (!atomic_load(&ctx->want_connected) || !ctx->auto_reconnect || !has_cfg) {
+		int quit_reason = atomic_load(&ctx->last_quit_reason);
+		bool retry_in_use =
+			(quit_reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE) &&
+			(ctx->in_use_retries_remaining > 0);
+
+		if (!atomic_load(&ctx->want_connected) || !has_cfg ||
+		    (!ctx->auto_reconnect && !retry_in_use)) {
 			chiaki_cond_wait(&ctx->reconnect_cond, &ctx->state_mutex);
 			continue;
 		}
 
 		uint64_t delay_ns = (uint64_t)ctx->reconnect_delay_sec * 1000000000ULL;
+		if (retry_in_use && delay_ns > 1500000000ULL)
+			delay_ns = 1500000000ULL;
+
 		uint64_t last_ns = (uint64_t)atomic_load(&ctx->last_disconnect_ns);
 		if (last_ns != 0 && now_ns >= last_ns && (now_ns - last_ns) < delay_ns) {
 			uint64_t rem_ms = (delay_ns - (now_ns - last_ns)) / 1000000ULL;
@@ -1042,10 +1069,21 @@ static void *reconnect_thread_func(void *data)
 			continue;
 		}
 
+		if (retry_in_use)
+			ctx->in_use_retries_remaining--;
+		int in_use_left = ctx->in_use_retries_remaining;
+		ctx->session_stopping = false;
+		ctx->session_cfg_dirty = false;
 		ctx->worker_starting = true;
 		chiaki_connect_cfg_t cfg = snapshot_cfg_locked(ctx);
 		chiaki_mutex_unlock(&ctx->state_mutex);
-		blog(LOG_INFO, "[chiaki-obs] Auto-reconnecting to console %s...", cfg.host);
+		if (retry_in_use) {
+			blog(LOG_INFO,
+			     "[chiaki-obs] Console still closing previous session (0x80108b10); retrying %s (%d retries left)...",
+			     cfg.host, in_use_left);
+		} else {
+			blog(LOG_INFO, "[chiaki-obs] Auto-reconnecting to console %s...", cfg.host);
+		}
 		if (!start_stream_cfg(ctx, &cfg)) {
 			atomic_store(&ctx->last_disconnect_ns,
 				     (unsigned long long)os_gettime_ns());
@@ -1081,6 +1119,7 @@ static void *chiaki_obs_create(obs_data_t *settings, obs_source_t *source)
 	bool low_lat = obs_data_get_bool(settings, S_LOW_LATENCY_AUDIO);
 	if (ctx->auto_connect && is_cfg_connectable_locked(ctx)) {
 		atomic_store(&ctx->want_connected, true);
+		ctx->in_use_retries_remaining = 8;
 		ctx->restart_requested = true;
 		ctx->restart_due_ns = 0;
 	}
@@ -1203,9 +1242,11 @@ static void chiaki_obs_update(void *data, obs_data_t *settings)
 	if (was_active && needs_session_restart) {
 		if (connectable) {
 			/* Coalesce rapid UI keystrokes/edits onto the background worker */
+			ctx->session_cfg_dirty = true;
 			ctx->restart_requested = true;
 			ctx->restart_due_ns = os_gettime_ns() + 350000000ULL;
 		} else {
+			ctx->session_stopping = true;
 			ctx->stop_requested = true;
 			ctx->restart_requested = false;
 		}
@@ -1668,13 +1709,28 @@ static bool btn_connect_cb(obs_properties_t *props, obs_property_t *property, vo
 		return false;
 	}
 
+	bool active_or_starting = atomic_load(&ctx->running) || ctx->worker_starting;
+	bool stopping = ctx->session_stopping || ctx->stop_requested;
 	atomic_store(&ctx->want_connected, true);
 	ctx->stop_requested = false;
+	ctx->in_use_retries_remaining = 8;
+
+	if (active_or_starting && !stopping && !ctx->session_cfg_dirty) {
+		blog(LOG_INFO,
+		     "[chiaki-obs] Manual connect requested: session already connecting or connected.");
+		chiaki_cond_signal(&ctx->reconnect_cond);
+		chiaki_mutex_unlock(&ctx->state_mutex);
+		return false;
+	}
+
+	atomic_store(&ctx->last_quit_reason, CHIAKI_QUIT_REASON_NONE);
+	ctx->session_cfg_dirty = false;
 	ctx->restart_requested = true;
 	ctx->restart_due_ns = 0;
 	chiaki_cond_signal(&ctx->reconnect_cond);
 	chiaki_mutex_unlock(&ctx->state_mutex);
 
+	blog(LOG_INFO, "[chiaki-obs] Manual connect requested.");
 	request_active_session_stop(ctx);
 	return false;
 }
@@ -1686,11 +1742,17 @@ static bool btn_disconnect_cb(obs_properties_t *props, obs_property_t *property,
 	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
 	chiaki_mutex_lock(&ctx->state_mutex);
 	atomic_store(&ctx->want_connected, false);
+	ctx->session_stopping = true;
 	ctx->stop_requested = true;
 	ctx->restart_requested = false;
+	ctx->restart_due_ns = 0;
+	ctx->session_cfg_dirty = false;
+	ctx->in_use_retries_remaining = 0;
+	atomic_store(&ctx->last_quit_reason, CHIAKI_QUIT_REASON_NONE);
 	chiaki_cond_signal(&ctx->reconnect_cond);
 	chiaki_mutex_unlock(&ctx->state_mutex);
 
+	blog(LOG_INFO, "[chiaki-obs] Manual disconnect requested.");
 	request_active_session_stop(ctx);
 	return false;
 }
