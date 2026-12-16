@@ -62,5 +62,5 @@ Copy `chiaki-obs.dll` (and its dependent `avcodec-63.dll`, `avutil-61.dll`, `swr
 3. Otherwise:
    - Click **Discover PS5/PS4 on LAN** (or enter your console's IP).
    - Enter your **PSN Account ID (Base64)** and the **8-Digit Remote Play PIN** from PS5 *Settings → System → Remote Play → Link Device*, then click **Pair / Register Console**.
-4. Choose **1080p**, **60 fps**, **H.265 / HEVC (PS5)** (or **H.265 / HEVC HDR (10-bit)**), set a high bitrate (e.g. `30000`–`100000` kbps on Ethernet), and pick a compatible decoder (**CUDA / NVDEC**, **Vulkan Video**, or **Software (CPU YUV)** with `Auto` threads).
+4. Choose **1080p**, **60 fps** (or **30 fps** for 30 fps games), **H.265 / HEVC (PS5)** or **H.265 / HEVC HDR (10-bit)**, set a high bitrate (`30,000`–`150,000` kbps at 30 fps or up to `200,000` kbps at 60 fps on Gigabit Ethernet), and pick a compatible decoder (**CUDA / NVDEC**, **Vulkan Video**, or **Software (CPU YUV)** with `Auto` threads).
 5. Click **Connect / Reconnect**.

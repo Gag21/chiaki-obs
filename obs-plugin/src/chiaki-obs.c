@@ -55,6 +55,9 @@ OBS_MODULE_USE_DEFAULT_LOCALE("chiaki-obs", "en-US")
 #define S_DUMP_RAW "dump_raw_bitstream"
 #define S_DUMP_RAW_PATH "raw_bitstream_path"
 
+#define CHIAKI_OBS_MAX_BITRATE_KBPS 200000
+#define CHIAKI_OBS_MAX_BITRATE_30FPS_KBPS 150000
+
 typedef struct chiaki_obs_source {
 	obs_source_t *source;
 	ChiakiLog log;
@@ -1010,8 +1013,19 @@ static bool start_stream_cfg(chiaki_obs_source_t *ctx, const chiaki_connect_cfg_
 		&info.video_profile, (ChiakiVideoResolutionPreset)cfg->resolution_preset,
 		(ChiakiVideoFPSPreset)cfg->fps_preset);
 	info.video_profile.codec = (ChiakiCodec)cfg->codec;
-	if (cfg->bitrate_kbps > 0)
-		info.video_profile.bitrate = (unsigned int)cfg->bitrate_kbps;
+	if (cfg->bitrate_kbps > 0) {
+		unsigned int req_bitrate = (unsigned int)cfg->bitrate_kbps;
+		if (req_bitrate > CHIAKI_OBS_MAX_BITRATE_KBPS)
+			req_bitrate = CHIAKI_OBS_MAX_BITRATE_KBPS;
+		if (cfg->fps_preset == CHIAKI_VIDEO_FPS_PRESET_30 &&
+		    req_bitrate > CHIAKI_OBS_MAX_BITRATE_30FPS_KBPS) {
+			blog(LOG_INFO,
+			     "[chiaki-obs] Clamping 30 fps bitrate request from %u to %u kbps for PS5 stability.",
+			     req_bitrate, CHIAKI_OBS_MAX_BITRATE_30FPS_KBPS);
+			req_bitrate = CHIAKI_OBS_MAX_BITRATE_30FPS_KBPS;
+		}
+		info.video_profile.bitrate = req_bitrate;
+	}
 
 	if (cfg->wake_on_connect) {
 		char wake_key[sizeof(info.regist_key) + 1];
@@ -2149,7 +2163,8 @@ static obs_properties_t *chiaki_obs_get_properties(void *data)
 	obs_property_list_add_int(codec, "H.264 / AVC", CHIAKI_CODEC_H264);
 	obs_property_set_modified_callback(codec, on_codec_changed);
 
-	obs_properties_add_int(props, S_BITRATE, obs_module_text("Bitrate"), 2000, 100000, 1000);
+	obs_properties_add_int(props, S_BITRATE, obs_module_text("Bitrate"), 2000,
+			       CHIAKI_OBS_MAX_BITRATE_KBPS, 1000);
 
 	obs_property_t *hw = obs_properties_add_list(
 		props, S_HW_DECODER, obs_module_text("HwDecoder"), OBS_COMBO_TYPE_LIST,

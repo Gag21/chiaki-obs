@@ -47,7 +47,7 @@ Download the archive for your OS from [**GitHub Releases**](https://github.com/G
 ## Quick Setup
 1. **Existing `chiaki-ng` users (Windows):** Click **Import Settings from chiaki-ng** at the top of the source properties to pull your saved keys, codec, resolution, FPS, bitrate, and discover your console's IP.
 2. **Fresh setup:** Click **Discover PS5/PS4 on LAN** (or enter Console IP), enter your Base64 PSN Account ID and the 8-digit code from **Settings → System → Remote Play → Link Device**, then click **Pair / Register Console**.
-3. Pick a compatible decoder (**CUDA / NVDEC** or **Vulkan Video** for lowest CPU load, or **Software (CPU YUV)** with `Auto` threads — all compatible decoders output bit-exact frames) and click **Connect / Reconnect**.
+3. Pick a compatible decoder (**CUDA / NVDEC** or **Vulkan Video** for lowest CPU load, or **Software (CPU YUV)** with `Auto` threads — all compatible decoders output bit-exact frames), set bitrate up to **150,000 kbps** (30 fps) or **200,000 kbps** (60 fps) on Gigabit Ethernet, and click **Connect / Reconnect**.
 
 ---
 
