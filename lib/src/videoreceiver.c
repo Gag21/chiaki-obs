@@ -261,7 +261,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 				event.video_fec_failure.idr_request_sent = idr_request_sent;
 				chiaki_session_send_event(video_receiver->session, &event);
 			}
-		int32_t lost = video_receiver->frame_index_cur - next_frame_expected + 1;
+		int32_t lost = (int32_t)(uint16_t)(video_receiver->frame_index_cur - next_frame_expected) + 1;
 		chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
 		video_receiver->frames_lost += lost;
 		video_receiver->frames_lost_total += lost;

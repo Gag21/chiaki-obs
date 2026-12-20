@@ -73,6 +73,7 @@ typedef struct chiaki_obs_source {
 	bool stop_requested;
 	bool session_stopping;
 	bool session_cfg_dirty;
+	bool wake_on_next_start;
 	int in_use_retries_remaining;
 	uint64_t restart_due_ns;
 	atomic_bool destroying;
@@ -969,7 +970,8 @@ static bool worker_should_abort(chiaki_obs_source_t *ctx)
 	return abort;
 }
 
-static bool start_stream_cfg(chiaki_obs_source_t *ctx, const chiaki_connect_cfg_t *cfg)
+static bool start_stream_cfg(chiaki_obs_source_t *ctx, const chiaki_connect_cfg_t *cfg,
+			     bool allow_wake)
 {
 	stop_stream_worker(ctx);
 
@@ -1027,7 +1029,7 @@ static bool start_stream_cfg(chiaki_obs_source_t *ctx, const chiaki_connect_cfg_
 		info.video_profile.bitrate = req_bitrate;
 	}
 
-	if (cfg->wake_on_connect) {
+	if (cfg->wake_on_connect && allow_wake) {
 		char wake_key[sizeof(info.regist_key) + 1];
 		memcpy(wake_key, info.regist_key, sizeof(info.regist_key));
 		wake_key[sizeof(info.regist_key)] = '\0';
@@ -1221,10 +1223,12 @@ static void *reconnect_thread_func(void *data)
 			ctx->restart_due_ns = 0;
 			ctx->session_stopping = false;
 			ctx->session_cfg_dirty = false;
+			bool allow_wake = ctx->wake_on_next_start;
+			ctx->wake_on_next_start = false;
 			ctx->worker_starting = true;
 			chiaki_connect_cfg_t cfg = snapshot_cfg_locked(ctx);
 			chiaki_mutex_unlock(&ctx->state_mutex);
-			if (!start_stream_cfg(ctx, &cfg)) {
+			if (!start_stream_cfg(ctx, &cfg, allow_wake)) {
 				atomic_store(&ctx->last_disconnect_ns,
 					     (unsigned long long)os_gettime_ns());
 			}
@@ -1240,6 +1244,17 @@ static void *reconnect_thread_func(void *data)
 		}
 
 		int quit_reason = atomic_load(&ctx->last_quit_reason);
+		if (quit_reason == CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN) {
+			if (atomic_exchange(&ctx->want_connected, false)) {
+				ctx->in_use_retries_remaining = 0;
+				ctx->wake_on_next_start = false;
+				blog(LOG_INFO,
+				     "[chiaki-obs] Console shut down or entered Rest Mode; pausing auto-reconnect until manual Connect.");
+			}
+			chiaki_cond_wait(&ctx->reconnect_cond, &ctx->state_mutex);
+			continue;
+		}
+
 		bool retry_in_use =
 			(quit_reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE) &&
 			(ctx->in_use_retries_remaining > 0);
@@ -1280,7 +1295,7 @@ static void *reconnect_thread_func(void *data)
 		} else {
 			blog(LOG_INFO, "[chiaki-obs] Auto-reconnecting to console %s...", cfg.host);
 		}
-		if (!start_stream_cfg(ctx, &cfg)) {
+		if (!start_stream_cfg(ctx, &cfg, false)) {
 			atomic_store(&ctx->last_disconnect_ns,
 				     (unsigned long long)os_gettime_ns());
 		}
@@ -1316,6 +1331,7 @@ static void *chiaki_obs_create(obs_data_t *settings, obs_source_t *source)
 	if (ctx->auto_connect && is_cfg_connectable_locked(ctx)) {
 		atomic_store(&ctx->want_connected, true);
 		ctx->in_use_retries_remaining = 8;
+		ctx->wake_on_next_start = true;
 		ctx->restart_requested = true;
 		ctx->restart_due_ns = 0;
 	}
@@ -1894,6 +1910,7 @@ static bool btn_connect_cb(obs_properties_t *props, obs_property_t *property, vo
 	free_live_diff(&diff);
 	atomic_store(&ctx->last_quit_reason, CHIAKI_QUIT_REASON_NONE);
 	ctx->session_cfg_dirty = false;
+	ctx->wake_on_next_start = true;
 	ctx->restart_requested = true;
 	ctx->restart_due_ns = 0;
 	chiaki_cond_signal(&ctx->reconnect_cond);
@@ -1919,6 +1936,7 @@ static bool btn_disconnect_cb(obs_properties_t *props, obs_property_t *property,
 	ctx->restart_requested = false;
 	ctx->restart_due_ns = 0;
 	ctx->session_cfg_dirty = false;
+	ctx->wake_on_next_start = false;
 	ctx->in_use_retries_remaining = 0;
 	atomic_store(&ctx->last_quit_reason, CHIAKI_QUIT_REASON_NONE);
 	chiaki_cond_signal(&ctx->reconnect_cond);

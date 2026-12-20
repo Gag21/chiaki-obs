@@ -205,6 +205,15 @@ CHIAKI_EXPORT void chiaki_frame_processor_report_packet_stats(ChiakiFrameProcess
 
 static ChiakiErrorCode chiaki_frame_processor_fec(ChiakiFrameProcessor *frame_processor)
 {
+	size_t received_total = frame_processor->units_source_received + frame_processor->units_fec_received;
+	if(received_total < frame_processor->units_source_expected)
+	{
+		CHIAKI_LOGW(frame_processor->log, "Frame Processor received %u+%u / %u+%u units, insufficient for FEC",
+					frame_processor->units_source_received, frame_processor->units_fec_received,
+					frame_processor->units_source_expected, frame_processor->units_fec_expected);
+		return CHIAKI_ERR_FEC_FAILED;
+	}
+
 	CHIAKI_LOGI(frame_processor->log, "Frame Processor received %u+%u / %u+%u units, attempting FEC",
 				frame_processor->units_source_received, frame_processor->units_fec_received,
 				frame_processor->units_source_expected, frame_processor->units_fec_expected);
@@ -301,7 +310,7 @@ CHIAKI_EXPORT ChiakiFrameProcessorFlushResult chiaki_frame_processor_flush(Chiak
 		if(unit->data_size < 2)
 		{
 			CHIAKI_LOGE(frame_processor->log, "Saved unit has size < 2");
-			chiaki_log_hexdump(frame_processor->log, CHIAKI_LOG_VERBOSE, frame_processor->frame_buf + i*frame_processor->buf_size_per_unit, 0x50);
+			chiaki_log_hexdump(frame_processor->log, CHIAKI_LOG_VERBOSE, frame_processor->frame_buf + i*frame_processor->buf_stride_per_unit, 0x50);
 			continue;
 		}
 		size_t part_size = unit->data_size - 2;

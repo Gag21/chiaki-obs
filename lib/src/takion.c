@@ -44,7 +44,7 @@
 #define TAKION_INBOUND_STREAMS 0x64
 
 #define TAKION_REORDER_QUEUE_SIZE_EXP 4 // => 16 entries
-#define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 6 // => 64 entries
+#define TAKION_AV_VIDEO_REORDER_QUEUE_SIZE_EXP 9 // => 512 entries (matches UNIT_SLOTS_MAX for high-bitrate frames)
 #define TAKION_AV_REORDER_TIMEOUT_US 16000 // ~1 frame at 60fps
 
 #define TAKION_POSTPONE_PACKETS_SIZE 32
@@ -195,12 +195,23 @@ static int takion_set_socket_rcvbuf(ChiakiTakion *takion)
 	const int large_rcvbuf = TAKION_SOCKET_RCVBUF;
 	int r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF,
 			   (const CHIAKI_SOCKET_BUF_TYPE)&large_rcvbuf, sizeof(large_rcvbuf));
+	if(r != 0)
+	{
+		const int fallback_rcvbuf = (int)takion->a_rwnd;
+		r = setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF,
+			       (const CHIAKI_SOCKET_BUF_TYPE)&fallback_rcvbuf, sizeof(fallback_rcvbuf));
+	}
 	if(r == 0)
-		return 0;
-
-	const int fallback_rcvbuf = (int)takion->a_rwnd;
-	return setsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF,
-			  (const CHIAKI_SOCKET_BUF_TYPE)&fallback_rcvbuf, sizeof(fallback_rcvbuf));
+	{
+		int granted = 0;
+		socklen_t optlen = sizeof(granted);
+		if(getsockopt(takion->sock, SOL_SOCKET, SO_RCVBUF,
+			      (CHIAKI_SOCKET_BUF_TYPE)&granted, &optlen) == 0)
+		{
+			CHIAKI_LOGI(takion->log, "Takion UDP SO_RCVBUF = %d bytes", granted);
+		}
+	}
+	return r;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, ChiakiTakionConnectInfo *info, chiaki_socket_t *sock)
@@ -1204,13 +1215,14 @@ static void *takion_thread_func(void *user)
 			}
 			break;
 		}
-		uint8_t *resized_buf = realloc(buf, received_size);
-		if(!resized_buf)
+		uint8_t *packet_buf = buf;
+		if(received_size < 1024)
 		{
-			free(buf);
-			continue;
+			uint8_t *resized_buf = realloc(buf, received_size);
+			if(resized_buf)
+				packet_buf = resized_buf;
 		}
-		takion_handle_packet(takion, resized_buf, received_size);
+		takion_handle_packet(takion, packet_buf, received_size);
 	}
 
 	// Other threads (e.g. the heartbeat or an IDR request) may still send data, so stop them from using the send buffer first
