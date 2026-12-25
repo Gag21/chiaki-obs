@@ -184,7 +184,7 @@ CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_video_sample_cb(uint8_t *buf, size_t bu
 				decoder->synthetic_candidate_duration_us = observed_duration_us;
 				decoder->synthetic_candidate_count = 1;
 			}
-			if(decoder->synthetic_candidate_count >= 3)
+			if(decoder->synthetic_candidate_count >= 12)
 			{
 				decoder->synthetic_frame_duration_us = decoder->synthetic_candidate_duration_us;
 				decoder->synthetic_candidate_count = 0;

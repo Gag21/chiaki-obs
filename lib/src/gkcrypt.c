@@ -2,6 +2,7 @@
 
 #include <chiaki/gkcrypt.h>
 #include <chiaki/session.h>
+#include <chiaki/time.h>
 
 #include <string.h>
 #include <assert.h>
@@ -36,6 +37,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_init(ChiakiGKCrypt *gkcrypt, Chiaki
 	gkcrypt->key_buf_start_offset = 0;
 	gkcrypt->last_key_pos = 0;
 	gkcrypt->key_buf_thread_stop = false;
+	gkcrypt->last_miss_log_ms = 0;
+	gkcrypt->miss_count_since_log = 0;
 
 	ChiakiErrorCode err;
 	if(gkcrypt->key_buf_size)
@@ -296,17 +299,25 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_gkcrypt_get_key_stream(ChiakiGKCrypt *gkcry
 
 	ChiakiErrorCode err;
 	if(key_pos < gkcrypt->key_buf_key_pos_min
-		|| key_pos + buf_size >= gkcrypt->key_buf_key_pos_min + gkcrypt->key_buf_populated)
+		|| key_pos + buf_size > gkcrypt->key_buf_key_pos_min + gkcrypt->key_buf_populated)
 	{
-		CHIAKI_LOGW(gkcrypt->log, "Requested key stream for key pos %#llx on GKCrypt %d, but it's not in the buffer:"
-				" key buf size %#llx, start offset: %#llx, populated: %#llx, min key pos: %#llx, last key pos: %#llx",
-				(unsigned long long)key_pos,
-				gkcrypt->index,
-				(unsigned long long)gkcrypt->key_buf_size,
-				(unsigned long long)gkcrypt->key_buf_start_offset,
-				(unsigned long long)gkcrypt->key_buf_populated,
-				(unsigned long long)gkcrypt->key_buf_key_pos_min,
-				(unsigned long long)gkcrypt->last_key_pos);
+		uint64_t now_ms = chiaki_time_now_monotonic_ms();
+		gkcrypt->miss_count_since_log++;
+		if(gkcrypt->last_miss_log_ms == 0 || now_ms - gkcrypt->last_miss_log_ms >= 1000)
+		{
+			CHIAKI_LOGW(gkcrypt->log, "Requested key stream for key pos %#llx on GKCrypt %d, but it's not in the buffer (misses in window: %llu):"
+					" key buf size %#llx, start offset: %#llx, populated: %#llx, min key pos: %#llx, last key pos: %#llx",
+					(unsigned long long)key_pos,
+					gkcrypt->index,
+					(unsigned long long)gkcrypt->miss_count_since_log,
+					(unsigned long long)gkcrypt->key_buf_size,
+					(unsigned long long)gkcrypt->key_buf_start_offset,
+					(unsigned long long)gkcrypt->key_buf_populated,
+					(unsigned long long)gkcrypt->key_buf_key_pos_min,
+					(unsigned long long)gkcrypt->last_key_pos);
+			gkcrypt->last_miss_log_ms = now_ms;
+			gkcrypt->miss_count_since_log = 0;
+		}
 		chiaki_mutex_unlock(&gkcrypt->key_buf_mutex);
 		err = chiaki_gkcrypt_gen_key_stream(gkcrypt, key_pos, buf, buf_size);
 	}
@@ -523,10 +534,14 @@ static void *gkcrypt_thread_func(void *user)
 					(unsigned long long)gkcrypt->last_key_pos);
 		*/
 
-		if(gkcrypt->last_key_pos > gkcrypt->key_buf_key_pos_min + gkcrypt->key_buf_populated)
+		if(gkcrypt->last_key_pos > gkcrypt->key_buf_key_pos_min + gkcrypt->key_buf_size)
 		{
-			// skip ahead if the last key pos is already beyond our buffer
-			uint64_t key_pos = (gkcrypt->last_key_pos / KEY_BUF_CHUNK_SIZE) * KEY_BUF_CHUNK_SIZE;
+			// skip ahead only if last_key_pos jumped beyond full buffer capacity, keeping half a buffer behind for reordered video packets
+			uint64_t keep_behind = gkcrypt->key_buf_size / 2;
+			uint64_t target_min = gkcrypt->last_key_pos > keep_behind ? (gkcrypt->last_key_pos - keep_behind) : 0;
+			uint64_t key_pos = (target_min / KEY_BUF_CHUNK_SIZE) * KEY_BUF_CHUNK_SIZE;
+			if(key_pos <= gkcrypt->key_buf_key_pos_min)
+				key_pos = (gkcrypt->last_key_pos / KEY_BUF_CHUNK_SIZE) * KEY_BUF_CHUNK_SIZE;
 			CHIAKI_LOGW(gkcrypt->log, "Already requested a higher key pos than in the buffer, skipping ahead from min %#llx to %#llx",
 						(unsigned long long)gkcrypt->key_buf_key_pos_min,
 						(unsigned long long)key_pos);

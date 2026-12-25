@@ -98,6 +98,14 @@ typedef struct chiaki_obs_source {
 	uint8_t param_sets[1024];
 	size_t param_sets_size;
 
+	/* 1-frame tick-paced jitter absorber for low-latency audio mode */
+	ChiakiMutex pace_mutex;
+	AVFrame *pace_ring[4];
+	int pace_head;
+	int pace_count;
+	bool pace_primed;
+	bool pace_had_empty;
+
 	ChiakiOpusDecoder opus_decoder;
 	bool opus_decoder_initialized;
 	uint32_t audio_channels;
@@ -207,39 +215,29 @@ static enum speaker_layout channels_to_obs_speakers(uint32_t channels)
 	}
 }
 
-static void on_video_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
+static void clear_pace_ring(chiaki_obs_source_t *ctx)
 {
-	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
-	int32_t frames_lost = 0;
-	ChiakiFfmpegFrame cframe = chiaki_ffmpeg_decoder_pull_frame(decoder, &frames_lost);
-	if (!cframe.frame)
-		return;
-
-	AVFrame *src = cframe.frame;
-	const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((enum AVPixelFormat)src->format);
-	if (desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
-		if (!ctx->sw_frame)
-			ctx->sw_frame = av_frame_alloc();
-		if (ctx->sw_frame)
-			av_frame_unref(ctx->sw_frame);
-		if (!ctx->sw_frame || av_hwframe_transfer_data(ctx->sw_frame, src, 0) < 0) {
-			if (!ctx->hw_transfer_err_logged) {
-				ctx->hw_transfer_err_logged = true;
-				blog(LOG_WARNING,
-				     "[chiaki-obs] Failed to transfer hardware video frame to system memory.");
-			}
-			av_frame_free(&cframe.frame);
-			return;
-		}
-		ctx->hw_transfer_err_logged = false;
-		av_frame_copy_props(ctx->sw_frame, src);
-		src = ctx->sw_frame;
+	chiaki_mutex_lock(&ctx->pace_mutex);
+	while (ctx->pace_count > 0) {
+		AVFrame *f = ctx->pace_ring[ctx->pace_head];
+		ctx->pace_ring[ctx->pace_head] = NULL;
+		ctx->pace_head = (ctx->pace_head + 1) % 4;
+		ctx->pace_count--;
+		if (f)
+			av_frame_free(&f);
 	}
+	ctx->pace_head = 0;
+	ctx->pace_primed = false;
+	ctx->pace_had_empty = false;
+	chiaki_mutex_unlock(&ctx->pace_mutex);
+}
 
+static void output_av_frame_to_obs(chiaki_obs_source_t *ctx, AVFrame *src, double pts_sec,
+				   bool use_arrival_ts)
+{
 	enum video_format obs_fmt = av_pix_fmt_to_obs((enum AVPixelFormat)src->format);
 	if (obs_fmt == VIDEO_FORMAT_NONE) {
 		blog(LOG_WARNING, "[chiaki-obs] Unsupported AVPixelFormat: %d", src->format);
-		av_frame_free(&cframe.frame);
 		return;
 	}
 
@@ -255,14 +253,17 @@ static void on_video_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
 	}
 
 	uint64_t now_ns = os_gettime_ns();
-	if (ctx->video_start_ns == 0)
-		ctx->video_start_ns = now_ns;
-	uint64_t pts_ns = (cframe.pts > 0.0) ? (uint64_t)(cframe.pts * 1000000000.0) : 0;
-	uint64_t ts = ctx->video_start_ns + pts_ns;
-	if ((now_ns > ts && (now_ns - ts) > 250000000ULL) ||
-	    (ts > now_ns && (ts - now_ns) > 250000000ULL)) {
-		ctx->video_start_ns = (now_ns >= pts_ns) ? (now_ns - pts_ns) : 0;
+	uint64_t ts = now_ns;
+	if (!use_arrival_ts) {
+		if (ctx->video_start_ns == 0)
+			ctx->video_start_ns = now_ns;
+		uint64_t pts_ns = (pts_sec > 0.0) ? (uint64_t)(pts_sec * 1000000000.0) : 0;
 		ts = ctx->video_start_ns + pts_ns;
+		if ((now_ns > ts && (now_ns - ts) > 250000000ULL) ||
+		    (ts > now_ns && (ts - now_ns) > 250000000ULL)) {
+			ctx->video_start_ns = (now_ns >= pts_ns) ? (now_ns - pts_ns) : 0;
+			ts = ctx->video_start_ns + pts_ns;
+		}
 	}
 	if (ts <= ctx->last_video_ts_ns)
 		ts = ctx->last_video_ts_ns + 1;
@@ -296,7 +297,155 @@ static void on_video_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
 		obs_frame.color_range_max);
 
 	obs_source_output_video(ctx->source, &obs_frame);
+}
+
+static void on_video_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
+{
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)user;
+	int32_t frames_lost = 0;
+	ChiakiFfmpegFrame cframe = chiaki_ffmpeg_decoder_pull_frame(decoder, &frames_lost);
+	if (!cframe.frame)
+		return;
+
+	bool low_lat = atomic_load(&ctx->low_latency_audio);
+	AVFrame *src = cframe.frame;
+	const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get((enum AVPixelFormat)src->format);
+	bool is_hw = desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL);
+
+	if (low_lat) {
+		AVFrame *queued = NULL;
+		if (is_hw) {
+			queued = av_frame_alloc();
+			if (!queued || av_hwframe_transfer_data(queued, src, 0) < 0) {
+				if (!ctx->hw_transfer_err_logged) {
+					ctx->hw_transfer_err_logged = true;
+					blog(LOG_WARNING,
+					     "[chiaki-obs] Failed to transfer hardware video frame to system memory.");
+				}
+				av_frame_free(&queued);
+				av_frame_free(&cframe.frame);
+				return;
+			}
+			ctx->hw_transfer_err_logged = false;
+			av_frame_copy_props(queued, src);
+			av_frame_free(&cframe.frame);
+		} else {
+			queued = cframe.frame;
+			cframe.frame = NULL;
+		}
+
+		if (av_pix_fmt_to_obs((enum AVPixelFormat)queued->format) == VIDEO_FORMAT_NONE) {
+			blog(LOG_WARNING, "[chiaki-obs] Unsupported AVPixelFormat: %d",
+			     queued->format);
+			av_frame_free(&queued);
+			return;
+		}
+
+		AVFrame *dropped = NULL;
+		chiaki_mutex_lock(&ctx->pace_mutex);
+		if (ctx->pace_count >= 4) {
+			dropped = ctx->pace_ring[ctx->pace_head];
+			ctx->pace_head = (ctx->pace_head + 1) % 4;
+			ctx->pace_count--;
+		}
+		int slot = (ctx->pace_head + ctx->pace_count) % 4;
+		ctx->pace_ring[slot] = queued;
+		ctx->pace_count++;
+		chiaki_mutex_unlock(&ctx->pace_mutex);
+		if (dropped)
+			av_frame_free(&dropped);
+		return;
+	}
+
+	if (is_hw) {
+		if (!ctx->sw_frame)
+			ctx->sw_frame = av_frame_alloc();
+		if (ctx->sw_frame)
+			av_frame_unref(ctx->sw_frame);
+		if (!ctx->sw_frame || av_hwframe_transfer_data(ctx->sw_frame, src, 0) < 0) {
+			if (!ctx->hw_transfer_err_logged) {
+				ctx->hw_transfer_err_logged = true;
+				blog(LOG_WARNING,
+				     "[chiaki-obs] Failed to transfer hardware video frame to system memory.");
+			}
+			av_frame_free(&cframe.frame);
+			return;
+		}
+		ctx->hw_transfer_err_logged = false;
+		av_frame_copy_props(ctx->sw_frame, src);
+		src = ctx->sw_frame;
+	}
+
+	output_av_frame_to_obs(ctx, src, cframe.pts, false);
 	av_frame_free(&cframe.frame);
+}
+
+static void chiaki_obs_video_tick(void *data, float seconds)
+{
+	chiaki_obs_source_t *ctx = (chiaki_obs_source_t *)data;
+	if (!atomic_load(&ctx->low_latency_audio)) {
+		if (ctx->pace_count > 0)
+			clear_pace_ring(ctx);
+		return;
+	}
+
+	double obs_tick_ms = (double)seconds * 1000.0;
+	double src_frame_ms = (ctx->fps_preset == CHIAKI_VIDEO_FPS_PRESET_30) ? 33.3667 : 16.6833;
+	int prime_target = (obs_tick_ms >= src_frame_ms * 0.85) ? 2 : 1;
+
+	AVFrame *out = NULL;
+	AVFrame *drop1 = NULL;
+	AVFrame *drop2 = NULL;
+
+	chiaki_mutex_lock(&ctx->pace_mutex);
+	if (!ctx->pace_primed) {
+		if (ctx->pace_count >= prime_target) {
+			ctx->pace_primed = true;
+			ctx->pace_had_empty = false;
+		} else {
+			chiaki_mutex_unlock(&ctx->pace_mutex);
+			return;
+		}
+	}
+
+	if (ctx->pace_count == 0) {
+		/* Re-prime after two consecutive empty ticks (handles 30->60 cleanly) */
+		if (ctx->pace_had_empty || prime_target == 2)
+			ctx->pace_primed = false;
+		ctx->pace_had_empty = true;
+		chiaki_mutex_unlock(&ctx->pace_mutex);
+		return;
+	}
+	ctx->pace_had_empty = false;
+
+	/* Keep latency bounded if producer outpaces OBS tick */
+	if (ctx->pace_count >= 4) {
+		drop1 = ctx->pace_ring[ctx->pace_head];
+		ctx->pace_ring[ctx->pace_head] = NULL;
+		ctx->pace_head = (ctx->pace_head + 1) % 4;
+		ctx->pace_count--;
+	}
+	if (obs_tick_ms > src_frame_ms * 1.25 && ctx->pace_count >= 2) {
+		drop2 = ctx->pace_ring[ctx->pace_head];
+		ctx->pace_ring[ctx->pace_head] = NULL;
+		ctx->pace_head = (ctx->pace_head + 1) % 4;
+		ctx->pace_count--;
+	}
+
+	out = ctx->pace_ring[ctx->pace_head];
+	ctx->pace_ring[ctx->pace_head] = NULL;
+	ctx->pace_head = (ctx->pace_head + 1) % 4;
+	ctx->pace_count--;
+	chiaki_mutex_unlock(&ctx->pace_mutex);
+
+	if (drop1)
+		av_frame_free(&drop1);
+	if (drop2)
+		av_frame_free(&drop2);
+	if (out) {
+		output_av_frame_to_obs(ctx, out, 0.0, true);
+		av_frame_free(&out);
+	}
 }
 
 static bool is_param_nalu(uint8_t header_byte, ChiakiCodec codec)
@@ -643,6 +792,7 @@ static void stop_stream_worker(chiaki_obs_source_t *ctx)
 	}
 	if (old_sw)
 		av_frame_free(&old_sw);
+	clear_pace_ring(ctx);
 
 	if (ctx->opus_decoder_initialized) {
 		chiaki_opus_decoder_fini(&ctx->opus_decoder);
@@ -792,6 +942,7 @@ static bool init_video_decoder_cfg(chiaki_obs_source_t *ctx, const chiaki_connec
 	}
 	if (old_sw)
 		av_frame_free(&old_sw);
+	clear_pace_ring(ctx);
 	return true;
 }
 
@@ -820,6 +971,7 @@ static bool swap_video_decoder_live(chiaki_obs_source_t *ctx, int codec, int fps
 	}
 	if (old_sw)
 		av_frame_free(&old_sw);
+	clear_pace_ring(ctx);
 
 	chiaki_mutex_lock(&ctx->session_ctrl_mutex);
 	if (ctx->session_stop_callable) {
@@ -1321,9 +1473,11 @@ static void *chiaki_obs_create(obs_data_t *settings, obs_source_t *source)
 	chiaki_mutex_init(&ctx->state_mutex, false);
 	chiaki_mutex_init(&ctx->session_ctrl_mutex, false);
 	chiaki_mutex_init(&ctx->decoder_mutex, false);
+	chiaki_mutex_init(&ctx->pace_mutex, false);
 	chiaki_mutex_init(&ctx->dump_mutex, false);
 	chiaki_cond_init(&ctx->reconnect_cond);
-	chiaki_log_init(&ctx->log, CHIAKI_LOG_ALL, chiaki_obs_log_cb, ctx);
+	chiaki_log_init(&ctx->log, CHIAKI_LOG_ERROR | CHIAKI_LOG_WARNING | CHIAKI_LOG_INFO,
+			chiaki_obs_log_cb, ctx);
 
 	chiaki_mutex_lock(&ctx->state_mutex);
 	read_settings_locked(ctx, settings);
@@ -1380,6 +1534,7 @@ static void chiaki_obs_destroy(void *data)
 	chiaki_mutex_fini(&ctx->session_ctrl_mutex);
 	chiaki_mutex_fini(&ctx->state_mutex);
 	chiaki_mutex_fini(&ctx->decoder_mutex);
+	chiaki_mutex_fini(&ctx->pace_mutex);
 	chiaki_mutex_fini(&ctx->dump_mutex);
 	bfree(ctx);
 }
@@ -2256,6 +2411,7 @@ static struct obs_source_info chiaki_obs_source_info = {
 	.create = chiaki_obs_create,
 	.destroy = chiaki_obs_destroy,
 	.update = chiaki_obs_update,
+	.video_tick = chiaki_obs_video_tick,
 	.get_defaults = chiaki_obs_get_defaults,
 	.get_properties = chiaki_obs_get_properties,
 };
@@ -2270,6 +2426,7 @@ static struct obs_source_info chiaki_obs_legacy_source_info = {
 	.create = chiaki_obs_create,
 	.destroy = chiaki_obs_destroy,
 	.update = chiaki_obs_update,
+	.video_tick = chiaki_obs_video_tick,
 	.get_defaults = chiaki_obs_get_defaults,
 	.get_properties = chiaki_obs_get_properties,
 };

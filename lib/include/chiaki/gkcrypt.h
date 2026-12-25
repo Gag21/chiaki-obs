@@ -16,6 +16,7 @@ extern "C" {
 
 #define CHIAKI_GKCRYPT_BLOCK_SIZE 0x10
 #define CHIAKI_GKCRYPT_KEY_BUF_BLOCKS_DEFAULT 0x40 // 256KB
+#define CHIAKI_GKCRYPT_KEY_BUF_BLOCKS_REMOTE 0x400 // 4MB (keeps history across 512-entry reorder queue at 150-200 Mbps)
 #define CHIAKI_GKCRYPT_GMAC_SIZE 4
 #define CHIAKI_GKCRYPT_GMAC_KEY_REFRESH_KEY_POS 45000
 #define CHIAKI_GKCRYPT_GMAC_KEY_REFRESH_IV_OFFSET 44910
@@ -44,6 +45,8 @@ typedef struct chiaki_gkcrypt_t {
 	uint8_t key_gmac_base[CHIAKI_GKCRYPT_BLOCK_SIZE];
 	uint8_t key_gmac_current[CHIAKI_GKCRYPT_BLOCK_SIZE];
 	uint64_t key_gmac_index_current;
+	uint64_t last_miss_log_ms;
+	uint64_t miss_count_since_log;
 	ChiakiLog *log;
 } ChiakiGKCrypt;
 
